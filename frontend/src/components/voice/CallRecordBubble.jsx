@@ -3,12 +3,7 @@ import { Phone, PhoneMissed, PhoneOff } from 'lucide-react';
 import { useVoiceCallStore } from '../../store/voiceCallStore';
 import { useAuthStore } from '../../store/authStore';
 import CallConfirmModal from './CallConfirmModal';
-
-const formatTime = (dateStr) => {
-    if (!dateStr) return '';
-    const d = new Date(dateStr);
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-};
+import { formatMessageTime } from '../../utils/dateUtils';
 
 const CallRecordBubble = ({ message }) => {
     const { callMeta, createdAt, sender } = message;
@@ -147,7 +142,7 @@ const CallRecordBubble = ({ message }) => {
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginTop: '2px' }}>
                         {subLabelEl}
                         <span style={{ fontSize: '11px', color: '#64748B', whiteSpace: 'nowrap' }}>
-                            {formatTime(createdAt)}
+                            {formatMessageTime(message)}
                         </span>
                     </div>
                 </div>

@@ -3,6 +3,7 @@ import { persist } from 'zustand/middleware';
 import { useAuthStore } from './authStore';
 import { useProjectStore } from './projectStore';
 import { apiFetch } from '../utils/api';
+import { getMessageDate } from '../utils/dateUtils';
 import {
     importPublicKey,
     importPrivateKey,
@@ -495,9 +496,9 @@ function mergeMessages(existingMsgs = [], incomingMsgs = []) {
     });
 
     const result = Array.from(map.values());
-    // Strict deterministic chronological sorting
+    // Strict deterministic chronological sorting with ObjectId date fallback
     result.sort((a, b) => {
-        const dateDiff = new Date(a.createdAt) - new Date(b.createdAt);
+        const dateDiff = getMessageDate(a).getTime() - getMessageDate(b).getTime();
         if (dateDiff === 0) {
             if (!a._id || !b._id) return 0;
             return a._id.toString().localeCompare(b._id.toString());
@@ -712,18 +713,32 @@ export const useChatStore = create(
 
             loadMoreProjectMessages: async (projectId) => {
                 const currentMessages = get().messagesCache[projectId] || get().messages;
-                if (!currentMessages || currentMessages.length === 0) return;
+                if (!currentMessages || currentMessages.length === 0) {
+                    set({ isMoreMessagesLoading: false });
+                    return { loadedCount: 0, hasMore: false };
+                }
 
                 const oldestMessage = currentMessages[0];
-                const oldestMessageDate = oldestMessage.createdAt;
-                const oldestMessageId = oldestMessage._id || oldestMessage.id;
+                const oldestMessageDate = getMessageDate(oldestMessage).toISOString();
+                const rawOldestId = oldestMessage._id || oldestMessage.id;
+                const isObjectId = rawOldestId && /^[0-9a-fA-F]{24}$/.test(String(rawOldestId));
 
+                set({ isMoreMessagesLoading: true });
                 try {
-                    const res = await apiFetch(`/api/chats/project/${projectId}?before=${oldestMessageDate}&beforeId=${oldestMessageId}`);
-                    if (!res.ok) return;
+                    const url = isObjectId
+                        ? `/api/chats/project/${projectId}?before=${encodeURIComponent(oldestMessageDate)}&beforeId=${encodeURIComponent(String(rawOldestId))}`
+                        : `/api/chats/project/${projectId}?before=${encodeURIComponent(oldestMessageDate)}`;
+                    const res = await apiFetch(url);
+                    if (!res.ok) {
+                        set({ isMoreMessagesLoading: false });
+                        return { loadedCount: 0, hasMore: true };
+                    }
                     const data = await res.json();
 
-                    if (data.length === 0) return;
+                    if (!Array.isArray(data) || data.length === 0) {
+                        set({ isMoreMessagesLoading: false });
+                        return { loadedCount: 0, hasMore: false };
+                    }
 
                     let { activeRecipientId } = get();
                     const myId = useAuthStore.getState().user?._id?.toString();
@@ -772,9 +787,12 @@ export const useChatStore = create(
                             isMoreMessagesLoading: false
                         };
                     });
+
+                    return { loadedCount: data.length, hasMore: data.length >= 30 };
                 } catch (err) {
                     console.error("[Pagination]", err);
                     set({ isMoreMessagesLoading: false });
+                    return { loadedCount: 0, hasMore: true };
                 }
             },
 
@@ -915,7 +933,7 @@ export const useChatStore = create(
 
                             if (recoveredCount > 0) {
                                 newMessages.sort((a, b) => {
-                                    const dateDiff = new Date(a.createdAt) - new Date(b.createdAt);
+                                    const dateDiff = getMessageDate(a).getTime() - getMessageDate(b).getTime();
                                     if (dateDiff === 0) {
                                         if (!a._id || !b._id) return 0;
                                         return a._id.toString().localeCompare(b._id.toString());

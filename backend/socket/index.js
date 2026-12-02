@@ -326,9 +326,10 @@ export const socketHandler = (io) => {
                     }
                 }
 
-                // Populate sender and replyTo for frontend preview in real-time
+                // Populate sender, receiver, and replyTo for frontend preview in real-time
                 msg = await msg.populate('sender', 'name email profilePicture');
-                msg = await msg.populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted', populate: { path: 'sender', select: 'name email' } });
+                msg = await msg.populate('receiver', 'name email profilePicture');
+                msg = await msg.populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt', populate: { path: 'sender', select: 'name email' } });
 
                 if (!isDuplicateReplay) {
                     // Emit to designated project room ONLY if this wasn't a client timeout retry

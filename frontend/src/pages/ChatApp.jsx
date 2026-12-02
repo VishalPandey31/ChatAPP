@@ -1,10 +1,13 @@
-import React, { useEffect, useState, useRef, useMemo } from 'react';
+import React, { useEffect, useLayoutEffect, useState, useRef, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAuthStore } from '../store/authStore';
 import { useChatStore } from '../store/chatStore';
 import { useProjectStore } from '../store/projectStore';
 import { apiFetch } from '../utils/api';
+import { getMessageDate, getCalendarDayKey, formatChatDateLabel, formatMessageTime } from '../utils/dateUtils';
+import SafeEmojiPicker from '../components/SafeEmojiPicker';
+import SafeErrorBoundary from '../components/SafeErrorBoundary';
 import { Loader2, Plus, Users, Send as SendIcon, Settings, Check, LogOut, CheckCheck, MapPin, Briefcase, Star, Search, Shield, Info, Reply, X, User as UserIcon, Building2, Pencil, Trash2, Camera, Smile, Image as ImageIcon, Video as VideoIcon, Clock, Copy, MessageSquare, MoreVertical, BarChart3, RefreshCcw, UserCircle, ChevronDown, Download } from 'lucide-react';
 import TeamModal from '../components/TeamModal';
 import ActiveMembersModal from '../components/ActiveMembersModal';
@@ -119,7 +122,16 @@ const ChatApp = () => {
   const [inputText, setInputText] = useState('');
   const activeMenuRef = useRef(null);
   const messagesEndRef = useRef(null);
+  const messagesContainerRef = useRef(null);
   const isScrolledUpRef = useRef(false);
+  const isNearBottomRef = useRef(true);
+  const hasInitialScrolledRef = useRef(false);
+  const shouldForceScrollBottomRef = useRef(false);
+  const prevLastMsgKeyRef = useRef(null);
+  const prevMsgCountRef = useRef(0);
+  const hasMoreHistoryRef = useRef(true);
+  const [stickyDateLabel, setStickyDateLabel] = useState('');
+  const [showStickyDate, setShowStickyDate] = useState(false);
   const [showScrollArrow, setShowScrollArrow] = useState(false);
   const [unreadScrollCount, setUnreadScrollCount] = useState(0);
   const fileInputRef = useRef(null);
@@ -388,6 +400,54 @@ const ChatApp = () => {
   }, [socket, projectId, user]);
 
   useEffect(() => {
+    // Reset scroll & pagination state cleanly when switching chats
+    hasInitialScrolledRef.current = false;
+    shouldForceScrollBottomRef.current = false;
+    isNearBottomRef.current = true;
+    isScrolledUpRef.current = false;
+    prevLastMsgKeyRef.current = null;
+    prevMsgCountRef.current = 0;
+    hasMoreHistoryRef.current = true;
+    setShowScrollArrow(false);
+    setUnreadScrollCount(0);
+    setStickyDateLabel('');
+    setShowStickyDate(false);
+  }, [projectId]);
+
+  const updateStickyDate = useCallback(() => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    const dividers = container.querySelectorAll('.chat-date-divider');
+    if (!dividers || dividers.length === 0) {
+      setShowStickyDate(false);
+      return;
+    }
+
+    const containerTop = container.getBoundingClientRect().top;
+    let currentDivider = null;
+    let currentDividerOffset = -Infinity;
+
+    for (let i = 0; i < dividers.length; i++) {
+      const div = dividers[i];
+      const rectTop = div.getBoundingClientRect().top - containerTop;
+      if (rectTop <= 18) {
+        currentDivider = div;
+        currentDividerOffset = rectTop;
+      } else {
+        break;
+      }
+    }
+
+    if (currentDivider) {
+      const label = currentDivider.getAttribute('data-date-label') || '';
+      setStickyDateLabel(label);
+      setShowStickyDate(currentDividerOffset < -4);
+    } else {
+      setShowStickyDate(false);
+    }
+  }, []);
+
+  useEffect(() => {
     const timer = setInterval(() => setTimeTicker(Date.now()), 60000);
     return () => clearInterval(timer);
   }, []);
@@ -458,8 +518,8 @@ const ChatApp = () => {
         
         // Push Notification & Sound if not the sender
         const incomingSenderId = typeof msg.sender === 'object' ? msg.sender?._id : msg.sender;
-        if (incomingSenderId !== user._id) {
-            if (isScrolledUpRef.current) {
+        if (user?._id && incomingSenderId !== user._id) {
+            if (isScrolledUpRef.current || !isNearBottomRef.current) {
                 setUnreadScrollCount(prev => prev + 1);
             }
             
@@ -486,7 +546,7 @@ const ChatApp = () => {
       const handleReactionUpdated = (msg) => updateMessage(msg);
       const handleStatusUpdate = ({messageId, status}) => updateMessageStatus(messageId, status);
       const handleProjectRead = ({readerId}) => updateProjectMessagesStatus(projectId, 'READ', readerId);
-      const handleDisplayTyping = ({senderId, name}) => senderId !== user._id && setTypingUsers(prev => new Map(prev).set(senderId, name));
+      const handleDisplayTyping = ({senderId, name}) => user?._id && senderId !== user._id && setTypingUsers(prev => new Map(prev).set(senderId, name));
       const handleHideTyping = ({senderId}) => {
           setTypingUsers(prev => {
               const newMap = new Map(prev);
@@ -528,16 +588,60 @@ const ChatApp = () => {
     }
   }, [socket, projectId, addMessage, updateMessage, deleteMessageLocally, updateMessageStatus, updateProjectMessagesStatus, user, navigate]);
 
-  useEffect(() => {
-    // Only smooth scroll if actually needed, don't blindly thrash layout
+  useLayoutEffect(() => {
+    const container = messagesContainerRef.current;
     const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
-    const senderId = lastMsg && (typeof lastMsg.sender === 'object' ? lastMsg.sender?._id : lastMsg.sender);
-    const isMine = senderId === user._id;
+    const lastMsgKey = lastMsg ? (lastMsg._id || lastMsg.clientMessageId || null) : null;
+    const prevLastKey = prevLastMsgKeyRef.current;
+    const prevCount = prevMsgCountRef.current;
 
-    if (!isScrolledUpRef.current || isMine) {
-       messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    prevLastMsgKeyRef.current = lastMsgKey;
+    prevMsgCountRef.current = messages.length;
+
+    if (!container) return;
+
+    // 1. Initial chat load: jump directly to the bottom once
+    if (!hasInitialScrolledRef.current && !isMessagesLoading && messages.length > 0) {
+      hasInitialScrolledRef.current = true;
+      isNearBottomRef.current = true;
+      isScrolledUpRef.current = false;
+      setShowScrollArrow(false);
+      setUnreadScrollCount(0);
+      container.scrollTop = container.scrollHeight;
+      requestAnimationFrame(updateStickyDate);
+      return;
     }
-  }, [messages]);
+
+    // 2. User explicitly sent a message (or clicked scroll-to-bottom): always scroll to bottom
+    if (shouldForceScrollBottomRef.current) {
+      shouldForceScrollBottomRef.current = false;
+      isNearBottomRef.current = true;
+      isScrolledUpRef.current = false;
+      setShowScrollArrow(false);
+      setUnreadScrollCount(0);
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      requestAnimationFrame(updateStickyDate);
+      return;
+    }
+
+    // 3. New message appended at bottom while user is ALREADY at the bottom
+    const isNewMessageAppended =
+      lastMsgKey &&
+      prevLastKey &&
+      lastMsgKey !== prevLastKey &&
+      messages.length >= prevCount;
+
+    if (isNewMessageAppended && isNearBottomRef.current && !isScrolledUpRef.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+
+    // Always re-evaluate sticky date after message updates (e.g. prepends, day rollover)
+    requestAnimationFrame(updateStickyDate);
+  }, [messages, isMessagesLoading, updateStickyDate]);
+
+  useEffect(() => {
+    updateStickyDate();
+  }, [timeTicker, updateStickyDate]);
 
   const updateSendButtonStyles = (val, img = pendingImage) => {
       // Maintained for backward compatibility; button state is now fully reactive
@@ -618,6 +722,7 @@ const ChatApp = () => {
     const unlockTimer = setTimeout(() => setIsSending(false), 5000);
 
     try {
+        const currentReplyToId = replyingTo?.id || null;
         setReplyingTo(null);
         setShowEmojiPicker(false);
         setInputText('');
@@ -634,13 +739,15 @@ const ChatApp = () => {
         };
 
         if (pendingImage) {
-            sendProjectMessage(activeProject, pendingImage, replyingTo?.id, 'IMAGE', msgOptions).catch(err => console.error(err));
+            shouldForceScrollBottomRef.current = true;
+            sendProjectMessage(activeProject, pendingImage, currentReplyToId, 'IMAGE', msgOptions).catch(err => console.error(err));
             setPendingImage(null);
             setIsViewOnceMedia(false);
         }
 
         if (pendingVideo) {
-            sendProjectMessage(activeProject, pendingVideo, replyingTo?.id, 'VIDEO', msgOptions).catch(err => console.error(err));
+            shouldForceScrollBottomRef.current = true;
+            sendProjectMessage(activeProject, pendingVideo, currentReplyToId, 'VIDEO', msgOptions).catch(err => console.error(err));
             setPendingVideo(null);
             setVideoInfo(null);
             setIsViewOnceMedia(false);
@@ -652,8 +759,9 @@ const ChatApp = () => {
                 setEditingMessage(null);
                 await useChatStore.getState().editProjectMessage(targetMsgId, activeProject, currentMessage);
             } else {
+                shouldForceScrollBottomRef.current = true;
                 // Async send in background without blocking UI
-                sendProjectMessage(activeProject, currentMessage, replyingTo?.id, 'TEXT', { selfDestructDuration: selfDestructTimer }).catch(err => console.error(err));
+                sendProjectMessage(activeProject, currentMessage, currentReplyToId, 'TEXT', { selfDestructDuration: selfDestructTimer }).catch(err => console.error(err));
                 
                 if (currentMessage.toLowerCase().includes('@ai')) {
                     setAiStatus({ type: 'success', text: 'AI is triggered, replying...' });
@@ -706,71 +814,116 @@ const ChatApp = () => {
   };
 
   const handleImageSelect = (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    if (file.size > 25 * 1024 * 1024) return alert('File is too large! Maximum 25MB allowed.');
-    
-    const reader = new FileReader();
-    reader.onload = (event) => {
-       const img = new window.Image();
-       img.onload = () => {
-           const canvas = document.createElement('canvas');
-           let { width, height } = img;
-           const MAX_SIZE = 1200;
-           
-           if (width > height) {
-               if (width > MAX_SIZE) {
-                   height = Math.round(height * (MAX_SIZE / width));
-                   width = MAX_SIZE;
+    try {
+      const file = e?.target?.files?.[0];
+      if (!file) return;
+      if (file.size > 25 * 1024 * 1024) {
+        if (e.target) e.target.value = '';
+        return alert('File is too large! Maximum 25MB allowed.');
+      }
+
+      const reader = new FileReader();
+      reader.onerror = () => {
+        alert('Could not read the selected image. Please try another file.');
+      };
+      reader.onload = (event) => {
+         const dataUrl = event?.target?.result;
+         if (!dataUrl || typeof dataUrl !== 'string') return;
+         const img = new window.Image();
+         img.onerror = () => {
+           alert('Unsupported or corrupted image file.');
+         };
+         img.onload = () => {
+             try {
+               const canvas = document.createElement('canvas');
+               let { width, height } = img;
+               if (!width || !height) {
+                 setPendingVideo(null);
+                 setVideoInfo(null);
+                 setPendingImage(dataUrl);
+                 updateSendButtonStyles(textareaRef.current?.value || '', dataUrl);
+                 return;
                }
-           } else {
-               if (height > MAX_SIZE) {
-                   width = Math.round(width * (MAX_SIZE / height));
-                   height = MAX_SIZE;
+               const MAX_SIZE = 1200;
+
+               if (width > height) {
+                   if (width > MAX_SIZE) {
+                       height = Math.round(height * (MAX_SIZE / width));
+                       width = MAX_SIZE;
+                   }
+               } else {
+                   if (height > MAX_SIZE) {
+                       width = Math.round(width * (MAX_SIZE / height));
+                       height = MAX_SIZE;
+                   }
                }
-           }
-           
-           canvas.width = width;
-           canvas.height = height;
-           const ctx = canvas.getContext('2d');
-           ctx.drawImage(img, 0, 0, width, height);
-           
-           // Aggressive optimization: 0.6 quality JPEG
-           const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.6);
-           setPendingVideo(null);
-           setVideoInfo(null);
-           setPendingImage(compressedDataUrl);
-           updateSendButtonStyles(textareaRef.current?.value || '', compressedDataUrl);
-       };
-       img.src = event.target.result;
-    };
-    reader.readAsDataURL(file);
-    e.target.value = ''; 
+
+               canvas.width = width;
+               canvas.height = height;
+               const ctx = canvas.getContext('2d');
+               if (!ctx) {
+                 setPendingVideo(null);
+                 setVideoInfo(null);
+                 setPendingImage(dataUrl);
+                 updateSendButtonStyles(textareaRef.current?.value || '', dataUrl);
+                 return;
+               }
+               ctx.drawImage(img, 0, 0, width, height);
+
+               // Aggressive optimization: 0.6 quality JPEG
+               const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.6);
+               setPendingVideo(null);
+               setVideoInfo(null);
+               setPendingImage(compressedDataUrl);
+               updateSendButtonStyles(textareaRef.current?.value || '', compressedDataUrl);
+             } catch (compressErr) {
+               console.warn('Image compression fallback:', compressErr);
+               setPendingVideo(null);
+               setVideoInfo(null);
+               setPendingImage(dataUrl);
+               updateSendButtonStyles(textareaRef.current?.value || '', dataUrl);
+             }
+         };
+         img.src = dataUrl;
+      };
+      reader.readAsDataURL(file);
+    } catch (err) {
+      console.error('handleImageSelect error:', err);
+    } finally {
+      if (e?.target) e.target.value = '';
+    }
   };
   
   const handleVideoSelect = (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    // 25MB safety cap for encrypted video
-    if (file.size > 25 * 1024 * 1024) {
-      alert('Video file is too large! Maximum 25MB allowed for encrypted transfer.');
-      e.target.value = '';
-      return;
+    try {
+      const file = e?.target?.files?.[0];
+      if (!file) return;
+      // 25MB safety cap for encrypted video
+      if (file.size > 25 * 1024 * 1024) {
+        alert('Video file is too large! Maximum 25MB allowed for encrypted transfer.');
+        if (e.target) e.target.value = '';
+        return;
+      }
+
+      setPendingImage(null);
+      setVideoInfo({ name: file.name || 'Video', size: (file.size / (1024 * 1024)).toFixed(1) + ' MB' });
+
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        if (event?.target?.result) {
+          setPendingVideo(event.target.result);
+          updateSendButtonStyles(textareaRef.current?.value || '', event.target.result);
+        }
+      };
+      reader.onerror = () => {
+        alert('Could not read video file. Please try another video.');
+      };
+      reader.readAsDataURL(file);
+    } catch (err) {
+      console.error('handleVideoSelect error:', err);
+    } finally {
+      if (e?.target) e.target.value = '';
     }
-
-    setPendingImage(null);
-    setVideoInfo({ name: file.name, size: (file.size / (1024 * 1024)).toFixed(1) + ' MB' });
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      setPendingVideo(event.target.result);
-      updateSendButtonStyles(textareaRef.current?.value || '', event.target.result);
-    };
-    reader.onerror = () => {
-      alert('Could not read video file. Please try another video.');
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
   };
 
   const handleClearChat = () => {
@@ -778,6 +931,521 @@ const ChatApp = () => {
         clearProjectChat(projectId);
     }
   };
+
+  const renderedMessages = useMemo(() => {
+                if (isMessagesLoading) {
+                  return (
+                    <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%', width: '100%' }}>
+                      <Loader2 size={32} className="lucide-spin" style={{ color: '#3B82F6' }} />
+                    </div>
+                  );
+                }
+
+                // SECURE LOCAL SEARCH FILTER
+                let displayMessages = messages;
+                if (showSearchInput && searchQuery.trim().length > 0) {
+                    const q = searchQuery.toLowerCase();
+                    displayMessages = messages.filter(msg => 
+                        msg.messageType === 'TEXT' && 
+                        !msg.deleted && 
+                        msg.content && 
+                        msg.content.toLowerCase().includes(q)
+                    );
+                }
+
+                if (!displayMessages || displayMessages.length === 0) {
+                  return (
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', opacity: 0.5, gap: '16px' }}>
+                      <MessageSquare size={48} style={{ color: '#64748B' }} />
+                      <p style={{ color: '#94A3B8', fontSize: '15px' }}>
+                          {showSearchInput ? "No matches found in loaded history" : "No messages in this chat yet."}
+                      </p>
+                    </div>
+                  );
+                }
+
+                const dayGroups = [];
+                let lastDayKey = null;
+                displayMessages.forEach((msg) => {
+                    const msgDate = getMessageDate(msg);
+                    const dayKey = getCalendarDayKey(msgDate);
+                    if (dayKey !== lastDayKey) {
+                        dayGroups.push({
+                            dayKey,
+                            dayLabel: formatChatDateLabel(msgDate),
+                            items: [msg]
+                        });
+                        lastDayKey = dayKey;
+                    } else {
+                        dayGroups[dayGroups.length - 1].items.push(msg);
+                    }
+                });
+
+                return dayGroups.map((group) => (
+                  <React.Fragment key={group.dayKey}>
+                    {/* Inline Calendar Day Pill */}
+                    <div
+                      className="chat-date-divider"
+                      data-date-label={group.dayLabel}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                        margin: '16px 0 14px 0',
+                        pointerEvents: 'none',
+                        userSelect: 'none'
+                      }}
+                    >
+                      <span style={{
+                        backgroundColor: 'rgba(15, 23, 42, 0.88)',
+                        color: '#94A3B8',
+                        fontSize: '12px',
+                        fontWeight: '600',
+                        padding: '5px 14px',
+                        borderRadius: '999px',
+                        border: '1px solid #1E293B',
+                        boxShadow: '0 2px 6px rgba(0,0,0,0.25)',
+                        fontFamily: '"Inter", sans-serif',
+                        letterSpacing: '0.2px'
+                      }}>
+                        {group.dayLabel}
+                      </span>
+                    </div>
+                    {group.items.map((msg, index) => {
+                  // CALL_RECORD: render as call bubble, skip normal message rendering
+                  if (msg.messageType === 'CALL_RECORD') {
+                      return <CallRecordBubble key={msg._id || index} message={msg} />;
+                  }
+
+                  const senderId = typeof msg.sender === 'object' ? msg.sender?._id : msg.sender;
+                  const isMine = user?._id ? senderId === user._id : false;
+                  const isAI = typeof msg.content === 'string' && msg.content.startsWith('🤖 AI:');
+                  
+                  // Safe fallback parsing for incoming messages regardless of backend Mongoose population status
+                  let senderDisplay = 'Teammate';
+                  if (typeof msg.sender === 'object' && msg.sender?.email) {
+                    senderDisplay = msg.sender.name || msg.sender.email.split('@')[0];
+                  } else if (currentProject) {
+                    const matchedMember = [currentProject.admin, ...(currentProject.collaborators || [])].find(m => m && (m._id === senderId || m === senderId));
+                    if (matchedMember && typeof matchedMember === 'object' && matchedMember.email) {
+                      senderDisplay = matchedMember.name || matchedMember.email.split('@')[0];
+                    }
+                  }
+
+                  const handleTouchStart = (e) => {
+                    e.currentTarget.style.transition = 'none';
+                    e.currentTarget.dataset.startX = e.touches[0].clientX;
+                    e.currentTarget.dataset.swiping = 'true';
+                  };
+
+                  const handleTouchMove = (e) => {
+                    if (e.currentTarget.dataset.swiping !== 'true') return;
+                    const startX = parseFloat(e.currentTarget.dataset.startX);
+                    const currentX = e.touches[0].clientX;
+                    const diffX = currentX - startX;
+                    
+                    // Incoming (left side) -> swipe right. Outgoing (right side) -> swipe left
+                    const isValidSwipe = isMine ? (diffX < 0 && diffX > -80) : (diffX > 0 && diffX < 80);
+                    
+                    if (isValidSwipe) {
+                       e.currentTarget.style.transform = `translateX(${diffX}px)`;
+                       const icon = e.currentTarget.querySelector('.swipe-reply-icon');
+                       if (icon) {
+                         icon.style.opacity = Math.min(Math.abs(diffX) / 50, 1);
+                       }
+                    }
+                  };
+
+                  const handleTouchEnd = (e, msg) => {
+                    e.currentTarget.dataset.swiping = 'false';
+                    const startX = parseFloat(e.currentTarget.dataset.startX);
+                    const endX = e.changedTouches[0].clientX;
+                    const diffX = endX - startX;
+
+                    e.currentTarget.style.transition = 'transform 0.3s cubic-bezier(0.2, 0.8, 0.2, 1)';
+                    e.currentTarget.style.transform = `translateX(0px)`;
+                    
+                    const icon = e.currentTarget.querySelector('.swipe-reply-icon');
+                    if (icon) {
+                       icon.style.transition = 'opacity 0.3s ease-out';
+                       icon.style.opacity = 0;
+                    }
+
+                    if ((!isMine && diffX > 50) || (isMine && diffX < -50)) {
+                      setReplyingTo({
+                          id: msg._id || msg.id,
+                          senderId: typeof msg.sender === 'object' ? (msg.sender?._id || msg.sender?.id) : msg.sender,
+                          text: msg.content || msg.text,
+                          messageType: msg.messageType,
+                          deleted: msg.deleted
+                      });
+                    }
+                    
+                    setTimeout(() => {
+                        if (e.currentTarget) e.currentTarget.style.transition = '';
+                        if (icon) icon.style.transition = '';
+                    }, 300);
+                  };
+
+                  const handleBubbleTouchStart = (e) => {
+                      pressTimer.current = setTimeout(() => {
+                           setActiveMenuMsgId(msg._id);
+                           if (window.navigator && window.navigator.vibrate) window.navigator.vibrate(50);
+                      }, 500);
+                  };
+                  const handleBubbleTouchEnd = () => {
+                      if (pressTimer.current) clearTimeout(pressTimer.current);
+                  };
+
+                  return (
+                    <div key={msg._id || msg.clientMessageId || `msg-${index}`} style={{ display: 'flex', justifyContent: isMine ? 'flex-end' : 'flex-start', marginBottom: '20px', width: '100%', maxWidth: '100%', overflowX: 'hidden', boxSizing: 'border-box' }}>
+                      <div style={{ display: 'flex', flexDirection: 'column', maxWidth: '85%', minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px', justifyContent: isMine ? 'flex-end' : 'flex-start' }}>
+                          {!isMine && <div style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#2563EB' }} />}
+                          <span style={{ fontSize: '12px', fontWeight: '600', color: '#94A3B8', fontFamily: '"Inter", sans-serif' }}>
+                            {isAI ? 'AI Assistant' : (isMine ? (user?.name || user?.email?.split('@')[0] || 'You') : senderDisplay)}
+                          </span>
+                          <span style={{ fontSize: '11px', color: '#64748B', fontFamily: '"Inter", sans-serif', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            {formatMessageTime(msg)}
+                            {msg.selfDestructDuration > 0 && (
+                                <span title={`Self-destruct timer: ${msg.selfDestructDuration}s`} style={{ color: '#f97316', display: 'inline-flex', alignItems: 'center', fontSize: '10px', background: 'rgba(249, 115, 22, 0.15)', padding: '1px 4px', borderRadius: '4px', fontWeight: 'bold' }}>
+                                    🔥 {msg.selfDestructDuration >= 3600 ? `${Math.round(msg.selfDestructDuration/3600)}h` : msg.selfDestructDuration >= 60 ? `${Math.round(msg.selfDestructDuration/60)}m` : `${msg.selfDestructDuration}s`}
+                                </span>
+                            )}
+                            {isMine && (
+                                msg.status === 'SENDING' ? <Clock size={12} opacity={0.6} title="Sending..." /> :
+                                msg.status === 'FAILED' ? <span style={{ color: '#EF4444', display: 'flex', alignItems: 'center', gap: '4px', cursor: 'pointer' }} onClick={() => useChatStore.getState().retryMessage(msg.clientMessageId, projectId)} title="Failed. Click to retry.">⚠️ Retry</span> :
+                                msg.status === 'READ' ? <CheckCheck size={14} color="#60A5FA" /> :
+                                msg.status === 'DELIVERED' ? <CheckCheck size={14} color="#94A3B8" /> :
+                                <Check size={14} color="#94A3B8" />
+                            )}
+                          </span>
+                        </div>
+                        
+                        <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                          
+                          {/* Swipe to reply icon indicator */}
+                          <div className="swipe-reply-icon" style={{  
+                            position: 'absolute', 
+                            [isMine ? 'right' : 'left']: '-30px', 
+                            opacity: 0, 
+                            color: '#e2e8f0', 
+                            backgroundColor: '#2563EB',
+                            borderRadius: '50%',
+                            padding: '4px',
+                            display: 'flex',
+                            justifyContent: 'center',
+                            alignItems: 'center'
+                          }}>
+                            <Reply size={14} style={{ transform: isMine ? 'scaleX(-1)' : 'none' }} />
+                          </div>
+
+                          <div id={`msg-bubble-${msg._id}`} data-ismine={Boolean(isMine)} className="chat-bubble relative group" 
+                            onTouchStart={(e) => { handleTouchStart(e); handleBubbleTouchStart(e); }}
+                            onTouchMove={(e) => { handleTouchMove(e); handleBubbleTouchEnd(e); }}
+                            onTouchEnd={(e) => { handleTouchEnd(e, msg); handleBubbleTouchEnd(e); }}
+                            onTouchCancel={handleBubbleTouchEnd}
+                            onContextMenu={(e) => { e.preventDefault(); setActiveMenuMsgId(msg._id); }}
+                            style={{ 
+                            background: isAI ? 'linear-gradient(135deg, #4C1D95 0%, #312E81 100%)' : (isMine ? 'linear-gradient(135deg, #2563EB 0%, #1D4ED8 100%)' : '#151E2F'), 
+                            color: isMine || isAI ? '#ffffff' : '#F8FAFC',
+                            padding: '12px 16px', 
+                            borderRadius: isMine ? '16px 16px 4px 16px' : '16px 16px 16px 4px',
+                            border: isMine ? 'none' : '1px solid #243044',
+                            wordBreak: 'break-word',
+                            overflowWrap: 'anywhere',
+                            whiteSpace: 'pre-wrap',
+                            minWidth: 0,
+                            maxWidth: '100%',
+                            boxSizing: 'border-box',
+                            lineHeight: '1.5',
+                            fontSize: '15px', 
+                            fontFamily: '"Inter", sans-serif',
+                            boxShadow: '0 2px 4px rgba(0,0,0,0.1)',
+                            userSelect: 'none', // Prevent text selection on mobile swipe
+                            zIndex: 2
+                          }}>
+                            {/* Hover Actions Menu Desktop/Mobile */}
+                            {!isMobile && (
+                            <div 
+                              style={{
+                                position: 'absolute',
+                                top: '50%',
+                                [isMine ? 'left' : 'right']: isMine ? (msg.deleted ? '-70px' : '-130px') : '-70px',
+                                transform: 'translateY(-50%)',
+                                display: 'flex',
+                                gap: '6px',
+                                opacity: 0,
+                                visibility: 'hidden',
+                                transition: 'opacity 0.2s',
+                              }}
+                              className="md-show-on-hover"
+                            >
+                                <div title="React" onClick={() => setReactionMsgId(reactionMsgId === msg._id ? null : msg._id)} style={{ width: '30px', height: '30px', borderRadius: '50%', backgroundColor: '#111827', border: '1px solid #243044', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', color: '#94A3B8' }} onMouseEnter={e => { e.currentTarget.style.color = '#F8FAFC'; e.currentTarget.style.backgroundColor = '#1E293B'; }} onMouseLeave={e => { e.currentTarget.style.color = '#94A3B8'; e.currentTarget.style.backgroundColor = '#111827'; }}><Smile size={14} /></div>
+                                {!msg.deleted && <div title="Reply" onClick={() => setReplyingTo({ id: msg._id || msg.id, senderId: typeof msg.sender === 'object' ? (msg.sender?._id || msg.sender?.id) : msg.sender, text: msg.content || msg.text, messageType: msg.messageType, deleted: msg.deleted })} style={{ width: '30px', height: '30px', borderRadius: '50%', backgroundColor: '#111827', border: '1px solid #243044', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', color: '#94A3B8' }} onMouseEnter={e => { e.currentTarget.style.color = '#F8FAFC'; e.currentTarget.style.backgroundColor = '#1E293B'; }} onMouseLeave={e => { e.currentTarget.style.color = '#94A3B8'; e.currentTarget.style.backgroundColor = '#111827'; }}><Reply size={14} /></div>}
+                                {isMine && !msg.deleted && msg.messageType === 'TEXT' && <div title="Edit" onClick={() => handleStartEdit(msg)} style={{ width: '30px', height: '30px', borderRadius: '50%', backgroundColor: '#111827', border: '1px solid #243044', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', color: '#94A3B8' }} onMouseEnter={e => { e.currentTarget.style.color = '#F8FAFC'; e.currentTarget.style.backgroundColor = '#1E293B'; }} onMouseLeave={e => { e.currentTarget.style.color = '#94A3B8'; e.currentTarget.style.backgroundColor = '#111827'; }}><Pencil size={14} /></div>}
+                                {isMine && !msg.deleted && <div title="Delete" onClick={() => { if(user?._id && socket && window.confirm('Delete message for everyone?')) socket.emit("delete_project_message", { messageId: msg._id, senderId: user._id, projectId }); }} style={{ width: '30px', height: '30px', borderRadius: '50%', backgroundColor: '#111827', border: '1px solid #243044', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', color: '#94A3B8' }} onMouseEnter={e => { e.currentTarget.style.color = '#EF4444'; e.currentTarget.style.backgroundColor = '#1E293B'; }} onMouseLeave={e => { e.currentTarget.style.color = '#94A3B8'; e.currentTarget.style.backgroundColor = '#111827'; }}><Trash2 size={14} /></div>}
+                            </div>
+                            )}
+                            
+                            {/* Unified Context Menu (Desktop Dropdown / Mobile Bottom Sheet) */}
+                            {activeMenuMsgId === msg._id && (
+                                <>
+                                  {/* Mobile Background Overlay */}
+                                  {isMobile && <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 100, backgroundColor: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(2px)' }} onPointerDown={() => setActiveMenuMsgId(null)} />}
+                                  {/* Desktop Background Capture */}
+                                  {!isMobile && <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 100 }} onPointerDown={() => setActiveMenuMsgId(null)} onContextMenu={(e) => { e.preventDefault(); setActiveMenuMsgId(null); }} />}
+                                  
+                                  <div 
+                                    ref={isMobile ? null : activeMenuRef}
+                                    style={isMobile ? {
+                                      position: 'fixed',
+                                      bottom: 0,
+                                      left: 0,
+                                      right: 0,
+                                      backgroundColor: '#111827',
+                                      borderTop: '1px solid #243044',
+                                      borderRadius: '24px 24px 0 0',
+                                      padding: '16px 20px',
+                                      paddingBottom: 'calc(16px + env(safe-area-inset-bottom, 20px))',
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: '4px',
+                                      zIndex: 101,
+                                      boxShadow: '0 -8px 24px rgba(0,0,0,0.6)',
+                                      maxHeight: '80vh',
+                                      overflowY: 'auto',
+                                      animation: 'slideUp 0.25s cubic-bezier(0.2, 0.8, 0.2, 1) forwards'
+                                    } : { 
+                                      position: 'fixed', 
+                                      opacity: 0, 
+                                      visibility: 'hidden',
+                                      backgroundColor: '#111827', 
+                                      border: '1px solid #243044', 
+                                      borderRadius: '12px', 
+                                      padding: '8px', 
+                                      display: 'flex', 
+                                      flexDirection: 'column', 
+                                      gap: '2px', 
+                                      zIndex: 101, 
+                                      boxShadow: '0 8px 24px rgba(0,0,0,0.5)', 
+                                      minWidth: '200px', 
+                                      maxWidth: 'calc(100vw - 24px)', 
+                                      maxHeight: '400px', 
+                                      overflowY: 'auto',
+                                      transform: 'scale(0.95)',
+                                      transition: 'opacity 0.15s ease-out, transform 0.15s ease-out'
+                                    }}>
+                                      
+                                      {/* Mobile Drag Handle */}
+                                      {isMobile && <div style={{ width: '40px', height: '5px', backgroundColor: '#334155', borderRadius: '10px', alignSelf: 'center', marginBottom: '12px' }} />}
+                                      {/* DESKTOP QUICK REACTIONS STRIP */}
+                                      <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 10px', marginBottom: '4px', backgroundColor: '#0F172A', borderRadius: '8px', userSelect: 'none' }}>
+                                          {['👍', '❤️', '😂', '😮', '😢', '🙏'].map(emoji => (
+                                              <div key={emoji} onClick={(e) => { 
+                                                   e.stopPropagation();
+                                                   if (socket && user?._id && msg?._id) {
+                                                     socket.emit("project_message_reaction", { messageId: msg._id, userId: user._id, reaction: emoji, projectId });
+                                                   }
+                                                   setActiveMenuMsgId(null);
+                                              }} style={{ fontSize: '20px', cursor: 'pointer', transform: 'scale(1)', transition: 'transform 0.1s' }} onMouseEnter={e => e.currentTarget.style.transform='scale(1.2)'} onMouseLeave={e => e.currentTarget.style.transform='scale(1)'}>
+                                                  {emoji}
+                                              </div>
+                                          ))}
+                                          <div onClick={(e) => { e.stopPropagation(); if (msg?._id) setReactionMsgId(msg._id); setActiveMenuMsgId(null); }} style={{ fontSize: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', width: '28px', height: '28px', backgroundColor: '#334155', borderRadius: '50%', cursor: 'pointer', color: '#F8FAFC' }} onMouseEnter={e => e.currentTarget.style.backgroundColor='#475569'} onMouseLeave={e => e.currentTarget.style.backgroundColor='#334155'}>
+                                              <Plus size={16} />
+                                          </div>
+                                      </div>
+
+                                      <div title="More Reactions" onClick={() => { setReactionMsgId(reactionMsgId === msg._id ? null : msg._id); setActiveMenuMsgId(null); }} style={{ color: '#94A3B8', padding: '12px 10px', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '15.5px', cursor: 'pointer', borderRadius: '6px' }} onMouseEnter={e=>e.currentTarget.style.backgroundColor='#1E293B'} onMouseLeave={e=>e.currentTarget.style.backgroundColor='transparent'}><Smile size={20} /> More Reactions</div>
+                                      
+                                      <div style={{ height: '1px', backgroundColor: isMobile ? '#1E293B' : '#243044', margin: '4px 0' }} />
+                                      
+                                      {!msg.deleted && msg.messageType === 'TEXT' && <div title="Copy" onClick={() => { navigator.clipboard.writeText(msg.content); setActiveMenuMsgId(null); }} style={{ color: '#94A3B8', padding: '12px 10px', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '15.5px', cursor: 'pointer', borderRadius: '6px' }} onMouseEnter={e=>e.currentTarget.style.backgroundColor='#1E293B'} onMouseLeave={e=>e.currentTarget.style.backgroundColor='transparent'}><Copy size={20} /> Copy Text</div>}
+                                      {!msg.deleted && <div title="Reply" onClick={() => { setReplyingTo({ id: msg._id || msg.id, senderId: typeof msg.sender === 'object' ? (msg.sender?._id || msg.sender?.id) : msg.sender, text: msg.content || msg.text, messageType: msg.messageType, deleted: msg.deleted }); setActiveMenuMsgId(null); }} style={{ color: '#94A3B8', padding: '12px 10px', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '15.5px', cursor: 'pointer', borderRadius: '6px' }} onMouseEnter={e=>e.currentTarget.style.backgroundColor='#1E293B'} onMouseLeave={e=>e.currentTarget.style.backgroundColor='transparent'}><Reply size={20} /> Reply</div>}
+                                      {isMine && !msg.deleted && msg.messageType === 'TEXT' && <div title="Edit" onClick={() => handleStartEdit(msg)} style={{ color: '#94A3B8', padding: '12px 10px', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '15.5px', cursor: 'pointer', borderRadius: '6px' }}><Pencil size={20} /> Edit</div>}
+                                      
+                                      <div style={{ height: '1px', backgroundColor: isMobile ? '#1E293B' : '#243044', margin: '4px 0' }} />
+                                      <div title="Delete for me" onClick={() => { setActiveMenuMsgId(null); useChatStore.getState().removeMessageFromUI(msg._id); }} style={{ color: '#EF4444', padding: '12px 10px', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '15.5px', cursor: 'pointer', borderRadius: '6px' }}><Trash2 size={20} /> Delete for me</div>
+                                      {isMine && !msg.deleted && <div title="Delete for everyone" onClick={() => { setActiveMenuMsgId(null); if(user?._id && socket && window.confirm('Delete message for everyone?')) socket.emit("delete_project_message", { messageId: msg._id, senderId: user._id, projectId }); }} style={{ color: '#EF4444', padding: '12px 10px', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '15.5px', cursor: 'pointer', borderRadius: '6px' }}><Trash2 size={20} /> Delete for everyone</div>}
+                                  </div>
+                                </>
+                            )}
+
+                            {/* Reply Context Nested Block */}
+                            {msg.replyTo && (() => {
+                              const replySenderId = typeof msg.replyTo.senderId === 'object' ? msg.replyTo.senderId?._id?.toString() : msg.replyTo.senderId?.toString();
+                              let replyDisplay = 'Teammate';
+                              if (user?._id && replySenderId === user._id.toString()) {
+                                replyDisplay = 'You';
+                              } else if (currentProject) {
+                                const matchedMember = [currentProject.admin, ...(currentProject.collaborators || [])].find(m => {
+                                    if (!m) return false;
+                                    const stringId = m._id ? m._id.toString() : m.toString();
+                                    return stringId === replySenderId;
+                                });
+                                if (matchedMember && typeof matchedMember === 'object' && matchedMember.email) {
+                                  replyDisplay = matchedMember.name || matchedMember.email.split('@')[0];
+                                }
+                              }
+                              return (
+                              <div 
+                                onClick={() => {
+                                  const targetId = typeof msg.replyTo === 'object' ? (msg.replyTo.id || msg.replyTo._id) : msg.replyTo;
+                                  const element = document.getElementById(`msg-bubble-${targetId}`);
+                                  if (element) {
+                                      element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                      element.classList.remove('highlight-flash');
+                                      void element.offsetWidth; // trigger reflow
+                                      element.classList.add('highlight-flash');
+                                  }
+                                }}
+                                onMouseEnter={e => e.currentTarget.style.backgroundColor = isMine ? 'rgba(0,0,0,0.25)' : 'rgba(0,0,0,0.35)'}
+                                onMouseLeave={e => e.currentTarget.style.backgroundColor = isMine ? 'rgba(0,0,0,0.15)' : 'rgba(0,0,0,0.25)'}
+                                style={{
+                                backgroundColor: isMine ? 'rgba(0,0,0,0.15)' : 'rgba(0,0,0,0.25)',
+                                borderLeft: `3px solid ${isMine ? '#93C5FD' : '#2563EB'}`,
+                                padding: '8px 12px',
+                                borderRadius: '6px',
+                                marginBottom: '10px',
+                                fontSize: '13px',
+                                cursor: 'pointer',
+                                transition: 'background-color 0.2s',
+                              }}>
+                                <div style={{ fontWeight: '600', color: isMine ? '#BFDBFE' : '#60A5FA', marginBottom: '2px' }}>
+                                  {replyDisplay}
+                                </div>
+                                <div style={{ color: isMine ? '#E0F2FE' : '#94A3B8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                  {msg.replyTo.messageType === 'IMAGE' && <ImageIcon size={12} />}
+                                  {msg.replyTo.messageType === 'VIDEO' && <VideoIcon size={12} />}
+                                  {msg.replyTo.messageType === 'IMAGE' ? 'Photo' : msg.replyTo.messageType === 'VIDEO' ? 'Video' : msg.replyTo.text}
+                                </div>
+                              </div>
+                              );
+                            })()}
+                            
+                            {msg.deleted ? (
+                                <div style={{ fontStyle: 'italic', color: isMine ? 'rgba(255,255,255,0.7)' : '#94A3B8', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                    <Trash2 size={14} opacity={0.6}/> This message was deleted
+                                </div>
+                            ) : msg.viewOnce ? (
+                                msg.viewed ? (
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: isMine ? 'rgba(255,255,255,0.7)' : '#94A3B8', fontStyle: 'italic', padding: '6px 12px', background: 'rgba(0,0,0,0.2)', borderRadius: '8px', border: '1px dashed #334155' }}>
+                                        <EyeIcon size={16} opacity={0.5} /> Opened View-Once Media (Burned 🔥)
+                                    </div>
+                                ) : (
+                                    <div 
+                                        onClick={() => setViewOnceActiveMsg(msg)}
+                                        style={{ 
+                                            display: 'flex', 
+                                            alignItems: 'center', 
+                                            gap: '12px', 
+                                            cursor: 'pointer', 
+                                            background: 'linear-gradient(135deg, rgba(236, 72, 153, 0.25), rgba(168, 85, 247, 0.25))', 
+                                            border: '1px solid rgba(236, 72, 153, 0.5)', 
+                                            borderRadius: '12px', 
+                                            padding: '10px 14px',
+                                            boxShadow: '0 4px 12px rgba(236, 72, 153, 0.2)',
+                                            userSelect: 'none'
+                                        }}
+                                    >
+                                        <div style={{ width: '34px', height: '34px', borderRadius: '50%', background: '#ec4899', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 'bold', fontSize: '15px', boxShadow: '0 0 10px rgba(236, 72, 153, 0.6)' }}>
+                                            ①
+                                        </div>
+                                        <div>
+                                            <div style={{ fontWeight: '700', fontSize: '13.5px', color: '#f472b6' }}>
+                                                {msg.messageType === 'VIDEO' ? 'View-Once Video' : 'View-Once Photo'}
+                                            </div>
+                                            <div style={{ fontSize: '11px', color: '#cbd5e1' }}>
+                                                Tap to open (5s countdown 🔥)
+                                            </div>
+                                        </div>
+                                    </div>
+                                )
+                            ) : msg.messageType === 'IMAGE' ? (
+                                <div style={{ position: 'relative', display: 'inline-block' }}>
+                                    <img src={msg.content} alt="Shared UI" draggable={false} style={{ maxWidth: '280px', maxHeight: '280px', borderRadius: '8px', cursor: 'pointer', display: 'block' }} onClick={() => setShowImageLightbox(msg.content)} />
+                                    <button 
+                                        type="button" 
+                                        onClick={(e) => { e.stopPropagation(); downloadMediaFile(msg.content, 'PHOTO'); }}
+                                        title="Save to Gallery"
+                                        style={{ position: 'absolute', bottom: '8px', right: '8px', backgroundColor: 'rgba(15, 23, 42, 0.85)', color: '#FFFFFF', border: '1px solid rgba(255,255,255,0.2)', borderRadius: '50%', width: '32px', height: '32px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', backdropFilter: 'blur(4px)', transition: 'all 0.15s' }}
+                                    >
+                                        <Download size={15} />
+                                    </button>
+                                </div>
+                            ) : msg.messageType === 'VIDEO' ? (
+                                <div style={{ position: 'relative', maxWidth: '320px', borderRadius: '10px', overflow: 'hidden', backgroundColor: '#0B1120', border: '1px solid #243044' }}>
+                                    <video 
+                                        src={msg.content} 
+                                        controls 
+                                        playsInline
+                                        preload="metadata"
+                                        style={{ width: '100%', maxHeight: '240px', display: 'block', borderRadius: '8px 8px 0 0', outline: 'none', backgroundColor: '#000' }} 
+                                    />
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 10px', fontSize: '11px', color: '#94A3B8', backgroundColor: '#111827' }}>
+                                        <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                            <Shield size={12} color="#10B981" /> Encrypted Video
+                                        </span>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                            <span style={{ cursor: 'pointer', color: '#10B981', display: 'flex', alignItems: 'center', gap: '3px', fontWeight: '500' }} onClick={() => downloadMediaFile(msg.content, 'VIDEO')} title="Save to Gallery">
+                                                <Download size={13} /> Save
+                                            </span>
+                                            <span style={{ cursor: 'pointer', color: '#60A5FA', fontWeight: '500' }} onClick={() => setShowVideoLightbox(msg.content)}>
+                                                Fullscreen
+                                            </span>
+                                        </div>
+                                    </div>
+                                </div>
+                            ) : (msg.content === '🔒 Encrypted message' || msg.decryptionState === 'FAILED_ROTATED' || msg.decryptionState === 'FAILED_CRYPTO') ? (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: isMine ? '#FDE047' : '#FBBF24', fontSize: '14.5px' }}>
+                                        <Lock size={15} />
+                                        <span style={{ fontWeight: '500' }}>Encrypted message</span>
+                                    </div>
+
+                                </div>
+                            ) : (
+                                renderMessageContent(msg.content)
+                            )}
+
+                            {msg.edited && !msg.deleted && <span style={{ fontSize: '11px', marginLeft: '6px', opacity: 0.7 }}>(edited)</span>}
+
+                            {/* Reactions */}
+                            {msg.reactions && msg.reactions.length > 0 && (
+                                <div style={{ 
+                                    position: 'absolute', 
+                                    bottom: '-12px', 
+                                    [isMine ? 'right' : 'left']: '16px', 
+                                    display: 'flex', 
+                                    alignItems: 'center',
+                                    gap: '2px', 
+                                    flexWrap: 'nowrap',
+                                    backgroundColor: '#1E293B',
+                                    padding: '2px 6px',
+                                    borderRadius: '12px',
+                                    border: '1px solid #334155',
+                                    boxShadow: '0 2px 4px rgba(0,0,0,0.3)',
+                                    zIndex: 5
+                                }}>
+                                    {Object.entries(msg.reactions.reduce((acc, r) => { acc[r.reaction] = (acc[r.reaction] || 0) + 1; return acc; }, {})).slice(0, 4).map(([emoji, count]) => (
+                                        <div key={emoji} onClick={(e) => { e.stopPropagation(); if (user?._id && socket && msg?._id) socket.emit("project_message_reaction", { messageId: msg._id, userId: user._id, reaction: emoji, projectId }); }} style={{ fontSize: '13px', display: 'flex', alignItems: 'center', cursor: 'pointer', userSelect: 'none' }}>
+                                            <span>{emoji}</span>
+                                            {count > 1 && <span style={{ fontSize: '11px', marginLeft: '3px', color: '#CBD5E1', fontWeight: 'bold' }}>{count}</span>}
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+                  </React.Fragment>
+                ));
+              }, [messages, isMessagesLoading, user, currentProject, isMobile, activeMenuMsgId, reactionMsgId, projectId, showSearchInput, searchQuery, timeTicker]);
 
   if (user?.role === 'USER' && user?.approvalStatus === 'PENDING') {
     return (
@@ -1177,32 +1845,78 @@ const ChatApp = () => {
             </div>
         )}
 
+            {/* Messages Wrapper (supports Sticky Date Header & Floating Scroll-to-Bottom Button) */}
+            <div style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+            
+              {/* Floating Sticky Date Pill */}
+              {showStickyDate && stickyDateLabel && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: '10px',
+                    left: '50%',
+                    transform: 'translateX(-50%)',
+                    zIndex: 35,
+                    pointerEvents: 'none',
+                    backgroundColor: 'rgba(15, 23, 42, 0.92)',
+                    backdropFilter: 'blur(8px)',
+                    color: '#E2E8F0',
+                    fontSize: '12px',
+                    fontWeight: '600',
+                    padding: '5px 14px',
+                    borderRadius: '999px',
+                    border: '1px solid rgba(51, 65, 85, 0.9)',
+                    boxShadow: '0 4px 12px rgba(0, 0, 0, 0.4)',
+                    fontFamily: '"Inter", sans-serif',
+                    letterSpacing: '0.2px',
+                    whiteSpace: 'nowrap'
+                  }}
+                >
+                  {stickyDateLabel}
+                </div>
+              )}
+
             {/* Messages */}
-            <div className="chat-messages" onScroll={(e) => {
+            <div ref={messagesContainerRef} className="chat-messages" onScroll={(e) => {
                 if (activeMenuMsgId) setActiveMenuMsgId(null);
                 
-                const scrollContainer = e.target;
+                const scrollContainer = e.currentTarget;
                 const { scrollTop, scrollHeight, clientHeight } = scrollContainer;
-                const isUp = scrollHeight - scrollTop - clientHeight > 150;
+                const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
+                const isUp = distanceFromBottom > 100;
+                const isNearBottom = distanceFromBottom <= 80;
                 
+                isNearBottomRef.current = isNearBottom;
                 if (isUp !== isScrolledUpRef.current) {
                     isScrolledUpRef.current = isUp;
                     setShowScrollArrow(isUp);
                 }
                 
-                if (!isUp && unreadScrollCount > 0) {
+                if (isNearBottom && unreadScrollCount > 0) {
                     setUnreadScrollCount(0);
                 }
 
-                if (scrollTop < 50) {
+                updateStickyDate();
+
+                if (scrollTop < 50 && hasMoreHistoryRef.current) {
                     const store = useChatStore.getState();
                     if (!store.isMessagesLoading && !store.isMoreMessagesLoading) {
                         const previousScrollHeight = scrollHeight;
-                        useChatStore.setState({ isMoreMessagesLoading: true }); // Prevent immediate refires
-                        store.loadMoreProjectMessages(projectId).finally(() => {
-                            setTimeout(() => {
-                                scrollContainer.scrollTop = Math.max(50, scrollContainer.scrollHeight - previousScrollHeight);
-                            }, 50);
+                        const previousScrollTop = scrollTop;
+                        store.loadMoreProjectMessages(projectId).then((res) => {
+                            if (res && res.hasMore === false) {
+                                hasMoreHistoryRef.current = false;
+                            }
+                            requestAnimationFrame(() => {
+                                requestAnimationFrame(() => {
+                                    if (!scrollContainer) return;
+                                    const newHeight = scrollContainer.scrollHeight;
+                                    if (newHeight > previousScrollHeight) {
+                                        scrollContainer.scrollTop = previousScrollTop + (newHeight - previousScrollHeight);
+                                    }
+                                    updateStickyDate();
+                                });
+                            });
                         });
                     }
                 }
@@ -1216,470 +1930,65 @@ const ChatApp = () => {
                   </div>
               )}
 
-              {useMemo(() => {
-                if (isMessagesLoading) {
-                  return (
-                    <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%', width: '100%' }}>
-                      <Loader2 size={32} className="lucide-spin" style={{ color: '#3B82F6' }} />
-                    </div>
-                  );
-                }
-
-                // SECURE LOCAL SEARCH FILTER
-                let displayMessages = messages;
-                if (showSearchInput && searchQuery.trim().length > 0) {
-                    const q = searchQuery.toLowerCase();
-                    displayMessages = messages.filter(msg => 
-                        msg.messageType === 'TEXT' && 
-                        !msg.deleted && 
-                        msg.content && 
-                        msg.content.toLowerCase().includes(q)
-                    );
-                }
-
-                if (!displayMessages || displayMessages.length === 0) {
-                  return (
-                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', opacity: 0.5, gap: '16px' }}>
-                      <MessageSquare size={48} style={{ color: '#64748B' }} />
-                      <p style={{ color: '#94A3B8', fontSize: '15px' }}>
-                          {showSearchInput ? "No matches found in loaded history" : "No messages in this chat yet."}
-                      </p>
-                    </div>
-                  );
-                }
-
-                return displayMessages.map((msg, index) => {
-                  // CALL_RECORD: render as call bubble, skip normal message rendering
-                  if (msg.messageType === 'CALL_RECORD') {
-                      return <CallRecordBubble key={msg._id || index} message={msg} />;
-                  }
-
-                  const senderId = typeof msg.sender === 'object' ? msg.sender?._id : msg.sender;
-                  const isMine = senderId === user._id;
-                  const isAI = typeof msg.content === 'string' && msg.content.startsWith('🤖 AI:');
-                  
-                  // Safe fallback parsing for incoming messages regardless of backend Mongoose population status
-                  let senderDisplay = 'Teammate';
-                  if (typeof msg.sender === 'object' && msg.sender?.email) {
-                    senderDisplay = msg.sender.name || msg.sender.email.split('@')[0];
-                  } else if (currentProject) {
-                    const matchedMember = [currentProject.admin, ...(currentProject.collaborators || [])].find(m => m && (m._id === senderId || m === senderId));
-                    if (matchedMember && typeof matchedMember === 'object' && matchedMember.email) {
-                      senderDisplay = matchedMember.name || matchedMember.email.split('@')[0];
-                    }
-                  }
-
-                  const handleTouchStart = (e) => {
-                    e.currentTarget.style.transition = 'none';
-                    e.currentTarget.dataset.startX = e.touches[0].clientX;
-                    e.currentTarget.dataset.swiping = 'true';
-                  };
-
-                  const handleTouchMove = (e) => {
-                    if (e.currentTarget.dataset.swiping !== 'true') return;
-                    const startX = parseFloat(e.currentTarget.dataset.startX);
-                    const currentX = e.touches[0].clientX;
-                    const diffX = currentX - startX;
-                    
-                    // Incoming (left side) -> swipe right. Outgoing (right side) -> swipe left
-                    const isValidSwipe = isMine ? (diffX < 0 && diffX > -80) : (diffX > 0 && diffX < 80);
-                    
-                    if (isValidSwipe) {
-                       e.currentTarget.style.transform = `translateX(${diffX}px)`;
-                       const icon = e.currentTarget.querySelector('.swipe-reply-icon');
-                       if (icon) {
-                         icon.style.opacity = Math.min(Math.abs(diffX) / 50, 1);
-                       }
-                    }
-                  };
-
-                  const handleTouchEnd = (e, msg) => {
-                    e.currentTarget.dataset.swiping = 'false';
-                    const startX = parseFloat(e.currentTarget.dataset.startX);
-                    const endX = e.changedTouches[0].clientX;
-                    const diffX = endX - startX;
-
-                    e.currentTarget.style.transition = 'transform 0.3s cubic-bezier(0.2, 0.8, 0.2, 1)';
-                    e.currentTarget.style.transform = `translateX(0px)`;
-                    
-                    const icon = e.currentTarget.querySelector('.swipe-reply-icon');
-                    if (icon) {
-                       icon.style.transition = 'opacity 0.3s ease-out';
-                       icon.style.opacity = 0;
-                    }
-
-                    if ((!isMine && diffX > 50) || (isMine && diffX < -50)) {
-                      setReplyingTo({
-                          id: msg._id || msg.id,
-                          senderId: typeof msg.sender === 'object' ? (msg.sender?._id || msg.sender?.id) : msg.sender,
-                          text: msg.content || msg.text,
-                          messageType: msg.messageType,
-                          deleted: msg.deleted
-                      });
-                    }
-                    
-                    setTimeout(() => {
-                        if (e.currentTarget) e.currentTarget.style.transition = '';
-                        if (icon) icon.style.transition = '';
-                    }, 300);
-                  };
-
-                  const handleBubbleTouchStart = (e) => {
-                      pressTimer.current = setTimeout(() => {
-                           setActiveMenuMsgId(msg._id);
-                           if (window.navigator && window.navigator.vibrate) window.navigator.vibrate(50);
-                      }, 500);
-                  };
-                  const handleBubbleTouchEnd = () => {
-                      if (pressTimer.current) clearTimeout(pressTimer.current);
-                  };
-
-                  return (
-                    <div key={msg._id || msg.clientMessageId || `msg-${index}`} style={{ display: 'flex', justifyContent: isMine ? 'flex-end' : 'flex-start', marginBottom: '20px', width: '100%', maxWidth: '100%', overflowX: 'hidden', boxSizing: 'border-box' }}>
-                      <div style={{ display: 'flex', flexDirection: 'column', maxWidth: '85%', minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px', justifyContent: isMine ? 'flex-end' : 'flex-start' }}>
-                          {!isMine && <div style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#2563EB' }} />}
-                          <span style={{ fontSize: '12px', fontWeight: '600', color: '#94A3B8', fontFamily: '"Inter", sans-serif' }}>
-                            {isAI ? 'AI Assistant' : (isMine ? (user.name || user.email.split('@')[0]) : senderDisplay)}
-                          </span>
-                          <span style={{ fontSize: '11px', color: '#64748B', fontFamily: '"Inter", sans-serif', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                            {new Date(msg.createdAt).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
-                            {msg.selfDestructDuration > 0 && (
-                                <span title={`Self-destruct timer: ${msg.selfDestructDuration}s`} style={{ color: '#f97316', display: 'inline-flex', alignItems: 'center', fontSize: '10px', background: 'rgba(249, 115, 22, 0.15)', padding: '1px 4px', borderRadius: '4px', fontWeight: 'bold' }}>
-                                    🔥 {msg.selfDestructDuration >= 3600 ? `${Math.round(msg.selfDestructDuration/3600)}h` : msg.selfDestructDuration >= 60 ? `${Math.round(msg.selfDestructDuration/60)}m` : `${msg.selfDestructDuration}s`}
-                                </span>
-                            )}
-                            {isMine && (
-                                msg.status === 'SENDING' ? <Clock size={12} opacity={0.6} title="Sending..." /> :
-                                msg.status === 'FAILED' ? <span style={{ color: '#EF4444', display: 'flex', alignItems: 'center', gap: '4px', cursor: 'pointer' }} onClick={() => useChatStore.getState().retryMessage(msg.clientMessageId, projectId)} title="Failed. Click to retry.">⚠️ Retry</span> :
-                                msg.status === 'READ' ? <CheckCheck size={14} color="#60A5FA" /> :
-                                msg.status === 'DELIVERED' ? <CheckCheck size={14} color="#94A3B8" /> :
-                                <Check size={14} color="#94A3B8" />
-                            )}
-                          </span>
-                        </div>
-                        
-                        <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                          
-                          {/* Swipe to reply icon indicator */}
-                          <div className="swipe-reply-icon" style={{  
-                            position: 'absolute', 
-                            [isMine ? 'right' : 'left']: '-30px', 
-                            opacity: 0, 
-                            color: '#e2e8f0', 
-                            backgroundColor: '#2563EB',
-                            borderRadius: '50%',
-                            padding: '4px',
-                            display: 'flex',
-                            justifyContent: 'center',
-                            alignItems: 'center'
-                          }}>
-                            <Reply size={14} style={{ transform: isMine ? 'scaleX(-1)' : 'none' }} />
-                          </div>
-
-                          <div id={`msg-bubble-${msg._id}`} data-ismine={Boolean(isMine)} className="chat-bubble relative group" 
-                            onTouchStart={(e) => { handleTouchStart(e); handleBubbleTouchStart(e); }}
-                            onTouchMove={(e) => { handleTouchMove(e); handleBubbleTouchEnd(e); }}
-                            onTouchEnd={(e) => { handleTouchEnd(e, msg); handleBubbleTouchEnd(e); }}
-                            onTouchCancel={handleBubbleTouchEnd}
-                            onContextMenu={(e) => { e.preventDefault(); setActiveMenuMsgId(msg._id); }}
-                            style={{ 
-                            background: isAI ? 'linear-gradient(135deg, #4C1D95 0%, #312E81 100%)' : (isMine ? 'linear-gradient(135deg, #2563EB 0%, #1D4ED8 100%)' : '#151E2F'), 
-                            color: isMine || isAI ? '#ffffff' : '#F8FAFC',
-                            padding: '12px 16px', 
-                            borderRadius: isMine ? '16px 16px 4px 16px' : '16px 16px 16px 4px',
-                            border: isMine ? 'none' : '1px solid #243044',
-                            wordBreak: 'break-word',
-                            overflowWrap: 'anywhere',
-                            whiteSpace: 'pre-wrap',
-                            minWidth: 0,
-                            maxWidth: '100%',
-                            boxSizing: 'border-box',
-                            lineHeight: '1.5',
-                            fontSize: '15px', 
-                            fontFamily: '"Inter", sans-serif',
-                            boxShadow: '0 2px 4px rgba(0,0,0,0.1)',
-                            userSelect: 'none', // Prevent text selection on mobile swipe
-                            zIndex: 2
-                          }}>
-                            {/* Hover Actions Menu Desktop/Mobile */}
-                            {!isMobile && (
-                            <div 
-                              style={{
-                                position: 'absolute',
-                                top: '50%',
-                                [isMine ? 'left' : 'right']: isMine ? (msg.deleted ? '-70px' : '-130px') : '-70px',
-                                transform: 'translateY(-50%)',
-                                display: 'flex',
-                                gap: '6px',
-                                opacity: 0,
-                                visibility: 'hidden',
-                                transition: 'opacity 0.2s',
-                              }}
-                              className="md-show-on-hover"
-                            >
-                                <div title="React" onClick={() => setReactionMsgId(reactionMsgId === msg._id ? null : msg._id)} style={{ width: '30px', height: '30px', borderRadius: '50%', backgroundColor: '#111827', border: '1px solid #243044', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', color: '#94A3B8' }} onMouseEnter={e => { e.currentTarget.style.color = '#F8FAFC'; e.currentTarget.style.backgroundColor = '#1E293B'; }} onMouseLeave={e => { e.currentTarget.style.color = '#94A3B8'; e.currentTarget.style.backgroundColor = '#111827'; }}><Smile size={14} /></div>
-                                {!msg.deleted && <div title="Reply" onClick={() => setReplyingTo({ id: msg._id || msg.id, senderId: typeof msg.sender === 'object' ? (msg.sender?._id || msg.sender?.id) : msg.sender, text: msg.content || msg.text, messageType: msg.messageType, deleted: msg.deleted })} style={{ width: '30px', height: '30px', borderRadius: '50%', backgroundColor: '#111827', border: '1px solid #243044', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', color: '#94A3B8' }} onMouseEnter={e => { e.currentTarget.style.color = '#F8FAFC'; e.currentTarget.style.backgroundColor = '#1E293B'; }} onMouseLeave={e => { e.currentTarget.style.color = '#94A3B8'; e.currentTarget.style.backgroundColor = '#111827'; }}><Reply size={14} /></div>}
-                                {isMine && !msg.deleted && msg.messageType === 'TEXT' && <div title="Edit" onClick={() => handleStartEdit(msg)} style={{ width: '30px', height: '30px', borderRadius: '50%', backgroundColor: '#111827', border: '1px solid #243044', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', color: '#94A3B8' }} onMouseEnter={e => { e.currentTarget.style.color = '#F8FAFC'; e.currentTarget.style.backgroundColor = '#1E293B'; }} onMouseLeave={e => { e.currentTarget.style.color = '#94A3B8'; e.currentTarget.style.backgroundColor = '#111827'; }}><Pencil size={14} /></div>}
-                                {isMine && !msg.deleted && <div title="Delete" onClick={() => { if(window.confirm('Delete message for everyone?')) socket.emit("delete_project_message", { messageId: msg._id, senderId: user._id, projectId }); }} style={{ width: '30px', height: '30px', borderRadius: '50%', backgroundColor: '#111827', border: '1px solid #243044', display: 'flex', justifyContent: 'center', alignItems: 'center', cursor: 'pointer', color: '#94A3B8' }} onMouseEnter={e => { e.currentTarget.style.color = '#EF4444'; e.currentTarget.style.backgroundColor = '#1E293B'; }} onMouseLeave={e => { e.currentTarget.style.color = '#94A3B8'; e.currentTarget.style.backgroundColor = '#111827'; }}><Trash2 size={14} /></div>}
-                            </div>
-                            )}
-                            
-                            {/* Unified Context Menu (Desktop Dropdown / Mobile Bottom Sheet) */}
-                            {activeMenuMsgId === msg._id && (
-                                <>
-                                  {/* Mobile Background Overlay */}
-                                  {isMobile && <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 100, backgroundColor: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(2px)' }} onPointerDown={() => setActiveMenuMsgId(null)} />}
-                                  {/* Desktop Background Capture */}
-                                  {!isMobile && <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 100 }} onPointerDown={() => setActiveMenuMsgId(null)} onContextMenu={(e) => { e.preventDefault(); setActiveMenuMsgId(null); }} />}
-                                  
-                                  <div 
-                                    ref={isMobile ? null : activeMenuRef}
-                                    style={isMobile ? {
-                                      position: 'fixed',
-                                      bottom: 0,
-                                      left: 0,
-                                      right: 0,
-                                      backgroundColor: '#111827',
-                                      borderTop: '1px solid #243044',
-                                      borderRadius: '24px 24px 0 0',
-                                      padding: '16px 20px',
-                                      paddingBottom: 'calc(16px + env(safe-area-inset-bottom, 20px))',
-                                      display: 'flex',
-                                      flexDirection: 'column',
-                                      gap: '4px',
-                                      zIndex: 101,
-                                      boxShadow: '0 -8px 24px rgba(0,0,0,0.6)',
-                                      maxHeight: '80vh',
-                                      overflowY: 'auto',
-                                      animation: 'slideUp 0.25s cubic-bezier(0.2, 0.8, 0.2, 1) forwards'
-                                    } : { 
-                                      position: 'fixed', 
-                                      opacity: 0, 
-                                      visibility: 'hidden',
-                                      backgroundColor: '#111827', 
-                                      border: '1px solid #243044', 
-                                      borderRadius: '12px', 
-                                      padding: '8px', 
-                                      display: 'flex', 
-                                      flexDirection: 'column', 
-                                      gap: '2px', 
-                                      zIndex: 101, 
-                                      boxShadow: '0 8px 24px rgba(0,0,0,0.5)', 
-                                      minWidth: '200px', 
-                                      maxWidth: 'calc(100vw - 24px)', 
-                                      maxHeight: '400px', 
-                                      overflowY: 'auto',
-                                      transform: 'scale(0.95)',
-                                      transition: 'opacity 0.15s ease-out, transform 0.15s ease-out'
-                                    }}>
-                                      
-                                      {/* Mobile Drag Handle */}
-                                      {isMobile && <div style={{ width: '40px', height: '5px', backgroundColor: '#334155', borderRadius: '10px', alignSelf: 'center', marginBottom: '12px' }} />}
-                                      {/* DESKTOP QUICK REACTIONS STRIP */}
-                                      <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 10px', marginBottom: '4px', backgroundColor: '#0F172A', borderRadius: '8px', userSelect: 'none' }}>
-                                          {['👍', '❤️', '😂', '😮', '😢', '🙏'].map(emoji => (
-                                              <div key={emoji} onClick={(e) => { 
-                                                   e.stopPropagation();
-                                                   socket.emit("project_message_reaction", { messageId: msg._id, userId: user._id, reaction: emoji, projectId });
-                                                   setActiveMenuMsgId(null);
-                                              }} style={{ fontSize: '20px', cursor: 'pointer', transform: 'scale(1)', transition: 'transform 0.1s' }} onMouseEnter={e => e.currentTarget.style.transform='scale(1.2)'} onMouseLeave={e => e.currentTarget.style.transform='scale(1)'}>
-                                                  {emoji}
-                                              </div>
-                                          ))}
-                                          <div onClick={(e) => { e.stopPropagation(); setReactionMsgId(msg._id); setActiveMenuMsgId(null); }} style={{ fontSize: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', width: '28px', height: '28px', backgroundColor: '#334155', borderRadius: '50%', cursor: 'pointer', color: '#F8FAFC' }} onMouseEnter={e => e.currentTarget.style.backgroundColor='#475569'} onMouseLeave={e => e.currentTarget.style.backgroundColor='#334155'}>
-                                              <Plus size={16} />
-                                          </div>
-                                      </div>
-
-                                      <div title="More Reactions" onClick={() => { setReactionMsgId(reactionMsgId === msg._id ? null : msg._id); setActiveMenuMsgId(null); }} style={{ color: '#94A3B8', padding: '12px 10px', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '15.5px', cursor: 'pointer', borderRadius: '6px' }} onMouseEnter={e=>e.currentTarget.style.backgroundColor='#1E293B'} onMouseLeave={e=>e.currentTarget.style.backgroundColor='transparent'}><Smile size={20} /> More Reactions</div>
-                                      
-                                      <div style={{ height: '1px', backgroundColor: isMobile ? '#1E293B' : '#243044', margin: '4px 0' }} />
-                                      
-                                      {!msg.deleted && msg.messageType === 'TEXT' && <div title="Copy" onClick={() => { navigator.clipboard.writeText(msg.content); setActiveMenuMsgId(null); }} style={{ color: '#94A3B8', padding: '12px 10px', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '15.5px', cursor: 'pointer', borderRadius: '6px' }} onMouseEnter={e=>e.currentTarget.style.backgroundColor='#1E293B'} onMouseLeave={e=>e.currentTarget.style.backgroundColor='transparent'}><Copy size={20} /> Copy Text</div>}
-                                      {!msg.deleted && <div title="Reply" onClick={() => { setReplyingTo({ id: msg._id || msg.id, senderId: typeof msg.sender === 'object' ? (msg.sender?._id || msg.sender?.id) : msg.sender, text: msg.content || msg.text, messageType: msg.messageType, deleted: msg.deleted }); setActiveMenuMsgId(null); }} style={{ color: '#94A3B8', padding: '12px 10px', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '15.5px', cursor: 'pointer', borderRadius: '6px' }} onMouseEnter={e=>e.currentTarget.style.backgroundColor='#1E293B'} onMouseLeave={e=>e.currentTarget.style.backgroundColor='transparent'}><Reply size={20} /> Reply</div>}
-                                      {isMine && !msg.deleted && msg.messageType === 'TEXT' && <div title="Edit" onClick={() => handleStartEdit(msg)} style={{ color: '#94A3B8', padding: '12px 10px', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '15.5px', cursor: 'pointer', borderRadius: '6px' }}><Pencil size={20} /> Edit</div>}
-                                      
-                                      <div style={{ height: '1px', backgroundColor: isMobile ? '#1E293B' : '#243044', margin: '4px 0' }} />
-                                      <div title="Delete for me" onClick={() => { setActiveMenuMsgId(null); useChatStore.getState().removeMessageFromUI(msg._id); }} style={{ color: '#EF4444', padding: '12px 10px', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '15.5px', cursor: 'pointer', borderRadius: '6px' }}><Trash2 size={20} /> Delete for me</div>
-                                      {isMine && !msg.deleted && <div title="Delete for everyone" onClick={() => { setActiveMenuMsgId(null); if(window.confirm('Delete message for everyone?')) socket.emit("delete_project_message", { messageId: msg._id, senderId: user._id, projectId }); }} style={{ color: '#EF4444', padding: '12px 10px', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '15.5px', cursor: 'pointer', borderRadius: '6px' }}><Trash2 size={20} /> Delete for everyone</div>}
-                                  </div>
-                                </>
-                            )}
-
-                            {/* Reply Context Nested Block */}
-                            {msg.replyTo && (() => {
-                              const replySenderId = typeof msg.replyTo.senderId === 'object' ? msg.replyTo.senderId?._id?.toString() : msg.replyTo.senderId?.toString();
-                              let replyDisplay = 'Teammate';
-                              if (replySenderId === user._id.toString()) {
-                                replyDisplay = 'You';
-                              } else if (currentProject) {
-                                const matchedMember = [currentProject.admin, ...(currentProject.collaborators || [])].find(m => {
-                                    if (!m) return false;
-                                    const stringId = m._id ? m._id.toString() : m.toString();
-                                    return stringId === replySenderId;
-                                });
-                                if (matchedMember && typeof matchedMember === 'object' && matchedMember.email) {
-                                  replyDisplay = matchedMember.name || matchedMember.email.split('@')[0];
-                                }
-                              }
-                              return (
-                              <div 
-                                onClick={() => {
-                                  const targetId = typeof msg.replyTo === 'object' ? (msg.replyTo.id || msg.replyTo._id) : msg.replyTo;
-                                  const element = document.getElementById(`msg-bubble-${targetId}`);
-                                  if (element) {
-                                      element.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                                      element.classList.remove('highlight-flash');
-                                      void element.offsetWidth; // trigger reflow
-                                      element.classList.add('highlight-flash');
-                                  }
-                                }}
-                                onMouseEnter={e => e.currentTarget.style.backgroundColor = isMine ? 'rgba(0,0,0,0.25)' : 'rgba(0,0,0,0.35)'}
-                                onMouseLeave={e => e.currentTarget.style.backgroundColor = isMine ? 'rgba(0,0,0,0.15)' : 'rgba(0,0,0,0.25)'}
-                                style={{
-                                backgroundColor: isMine ? 'rgba(0,0,0,0.15)' : 'rgba(0,0,0,0.25)',
-                                borderLeft: `3px solid ${isMine ? '#93C5FD' : '#2563EB'}`,
-                                padding: '8px 12px',
-                                borderRadius: '6px',
-                                marginBottom: '10px',
-                                fontSize: '13px',
-                                cursor: 'pointer',
-                                transition: 'background-color 0.2s',
-                              }}>
-                                <div style={{ fontWeight: '600', color: isMine ? '#BFDBFE' : '#60A5FA', marginBottom: '2px' }}>
-                                  {replyDisplay}
-                                </div>
-                                <div style={{ color: isMine ? '#E0F2FE' : '#94A3B8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                  {msg.replyTo.messageType === 'IMAGE' && <ImageIcon size={12} />}
-                                  {msg.replyTo.messageType === 'VIDEO' && <VideoIcon size={12} />}
-                                  {msg.replyTo.messageType === 'IMAGE' ? 'Photo' : msg.replyTo.messageType === 'VIDEO' ? 'Video' : msg.replyTo.text}
-                                </div>
-                              </div>
-                              );
-                            })()}
-                            
-                            {msg.deleted ? (
-                                <div style={{ fontStyle: 'italic', color: isMine ? 'rgba(255,255,255,0.7)' : '#94A3B8', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                    <Trash2 size={14} opacity={0.6}/> This message was deleted
-                                </div>
-                            ) : msg.viewOnce ? (
-                                msg.viewed ? (
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: isMine ? 'rgba(255,255,255,0.7)' : '#94A3B8', fontStyle: 'italic', padding: '6px 12px', background: 'rgba(0,0,0,0.2)', borderRadius: '8px', border: '1px dashed #334155' }}>
-                                        <EyeIcon size={16} opacity={0.5} /> Opened View-Once Media (Burned 🔥)
-                                    </div>
-                                ) : (
-                                    <div 
-                                        onClick={() => setViewOnceActiveMsg(msg)}
-                                        style={{ 
-                                            display: 'flex', 
-                                            alignItems: 'center', 
-                                            gap: '12px', 
-                                            cursor: 'pointer', 
-                                            background: 'linear-gradient(135deg, rgba(236, 72, 153, 0.25), rgba(168, 85, 247, 0.25))', 
-                                            border: '1px solid rgba(236, 72, 153, 0.5)', 
-                                            borderRadius: '12px', 
-                                            padding: '10px 14px',
-                                            boxShadow: '0 4px 12px rgba(236, 72, 153, 0.2)',
-                                            userSelect: 'none'
-                                        }}
-                                    >
-                                        <div style={{ width: '34px', height: '34px', borderRadius: '50%', background: '#ec4899', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 'bold', fontSize: '15px', boxShadow: '0 0 10px rgba(236, 72, 153, 0.6)' }}>
-                                            ①
-                                        </div>
-                                        <div>
-                                            <div style={{ fontWeight: '700', fontSize: '13.5px', color: '#f472b6' }}>
-                                                {msg.messageType === 'VIDEO' ? 'View-Once Video' : 'View-Once Photo'}
-                                            </div>
-                                            <div style={{ fontSize: '11px', color: '#cbd5e1' }}>
-                                                Tap to open (5s countdown 🔥)
-                                            </div>
-                                        </div>
-                                    </div>
-                                )
-                            ) : msg.messageType === 'IMAGE' ? (
-                                <div style={{ position: 'relative', display: 'inline-block' }}>
-                                    <img src={msg.content} alt="Shared UI" draggable={false} style={{ maxWidth: '280px', maxHeight: '280px', borderRadius: '8px', cursor: 'pointer', display: 'block' }} onClick={() => setShowImageLightbox(msg.content)} />
-                                    <button 
-                                        type="button" 
-                                        onClick={(e) => { e.stopPropagation(); downloadMediaFile(msg.content, 'PHOTO'); }}
-                                        title="Save to Gallery"
-                                        style={{ position: 'absolute', bottom: '8px', right: '8px', backgroundColor: 'rgba(15, 23, 42, 0.85)', color: '#FFFFFF', border: '1px solid rgba(255,255,255,0.2)', borderRadius: '50%', width: '32px', height: '32px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', backdropFilter: 'blur(4px)', transition: 'all 0.15s' }}
-                                    >
-                                        <Download size={15} />
-                                    </button>
-                                </div>
-                            ) : msg.messageType === 'VIDEO' ? (
-                                <div style={{ position: 'relative', maxWidth: '320px', borderRadius: '10px', overflow: 'hidden', backgroundColor: '#0B1120', border: '1px solid #243044' }}>
-                                    <video 
-                                        src={msg.content} 
-                                        controls 
-                                        playsInline
-                                        preload="metadata"
-                                        style={{ width: '100%', maxHeight: '240px', display: 'block', borderRadius: '8px 8px 0 0', outline: 'none', backgroundColor: '#000' }} 
-                                    />
-                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 10px', fontSize: '11px', color: '#94A3B8', backgroundColor: '#111827' }}>
-                                        <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                            <Shield size={12} color="#10B981" /> Encrypted Video
-                                        </span>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                            <span style={{ cursor: 'pointer', color: '#10B981', display: 'flex', alignItems: 'center', gap: '3px', fontWeight: '500' }} onClick={() => downloadMediaFile(msg.content, 'VIDEO')} title="Save to Gallery">
-                                                <Download size={13} /> Save
-                                            </span>
-                                            <span style={{ cursor: 'pointer', color: '#60A5FA', fontWeight: '500' }} onClick={() => setShowVideoLightbox(msg.content)}>
-                                                Fullscreen
-                                            </span>
-                                        </div>
-                                    </div>
-                                </div>
-                            ) : (msg.content === '🔒 Encrypted message' || msg.decryptionState === 'FAILED_ROTATED' || msg.decryptionState === 'FAILED_CRYPTO') ? (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: isMine ? '#FDE047' : '#FBBF24', fontSize: '14.5px' }}>
-                                        <Lock size={15} />
-                                        <span style={{ fontWeight: '500' }}>Encrypted message</span>
-                                    </div>
-
-                                </div>
-                            ) : (
-                                renderMessageContent(msg.content)
-                            )}
-
-                            {msg.edited && !msg.deleted && <span style={{ fontSize: '11px', marginLeft: '6px', opacity: 0.7 }}>(edited)</span>}
-
-                            {/* Reactions */}
-                            {msg.reactions && msg.reactions.length > 0 && (
-                                <div style={{ 
-                                    position: 'absolute', 
-                                    bottom: '-12px', 
-                                    [isMine ? 'right' : 'left']: '16px', 
-                                    display: 'flex', 
-                                    alignItems: 'center',
-                                    gap: '2px', 
-                                    flexWrap: 'nowrap',
-                                    backgroundColor: '#1E293B',
-                                    padding: '2px 6px',
-                                    borderRadius: '12px',
-                                    border: '1px solid #334155',
-                                    boxShadow: '0 2px 4px rgba(0,0,0,0.3)',
-                                    zIndex: 5
-                                }}>
-                                    {Object.entries(msg.reactions.reduce((acc, r) => { acc[r.reaction] = (acc[r.reaction] || 0) + 1; return acc; }, {})).slice(0, 4).map(([emoji, count]) => (
-                                        <div key={emoji} onClick={(e) => { e.stopPropagation(); if (user) socket.emit("project_message_reaction", { messageId: msg._id, userId: user._id, reaction: emoji, projectId }); }} style={{ fontSize: '13px', display: 'flex', alignItems: 'center', cursor: 'pointer', userSelect: 'none' }}>
-                                            <span>{emoji}</span>
-                                            {count > 1 && <span style={{ fontSize: '11px', marginLeft: '3px', color: '#CBD5E1', fontWeight: 'bold' }}>{count}</span>}
-                                        </div>
-                                    ))}
-                                </div>
-                            )}
-
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                });
-              }, [messages, isMessagesLoading, user, currentProject, isMobile, activeMenuMsgId, reactionMsgId, projectId, showSearchInput, searchQuery])}
+              {renderedMessages}
               <div ref={messagesEndRef} />
+            </div>
+
+            {/* WHATSAPP-STYLE SCROLL TO BOTTOM BADGE */}
+            {showScrollArrow && (
+                <div 
+                    onClick={() => {
+                        shouldForceScrollBottomRef.current = true;
+                        isNearBottomRef.current = true;
+                        isScrolledUpRef.current = false;
+                        setShowScrollArrow(false);
+                        setUnreadScrollCount(0);
+                        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+                    }}
+                    title="Scroll to bottom"
+                    style={{
+                        position: 'absolute',
+                        bottom: '16px',
+                        right: '20px',
+                        width: '42px',
+                        height: '42px',
+                        backgroundColor: '#1E293B',
+                        borderRadius: '50%',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        cursor: 'pointer',
+                        boxShadow: '0 4px 12px rgba(0,0,0,0.5)',
+                        zIndex: 40,
+                        border: '1px solid #334155',
+                        color: '#94A3B8',
+                        transition: 'all 0.2s'
+                    }}
+                >
+                    <ChevronDown size={24} />
+                    {unreadScrollCount > 0 && (
+                        <div style={{
+                            position: 'absolute',
+                            top: '-6px',
+                            right: '-6px',
+                            backgroundColor: '#25D366',
+                            color: '#000',
+                            fontSize: '11px',
+                            fontWeight: 'bold',
+                            minWidth: '20px',
+                            height: '20px',
+                            padding: '0 4px',
+                            borderRadius: '999px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            boxShadow: '0 2px 4px rgba(0,0,0,0.2)'
+                        }}>
+                            {unreadScrollCount}
+                        </div>
+                    )}
+                </div>
+            )}
             </div>
 
             {/* Typing Indicator */}
@@ -1714,11 +2023,11 @@ const ChatApp = () => {
               ) : replyingTo ? (() => {
                   const replyPreviewSenderId = typeof replyingTo.senderId === 'object' ? replyingTo.senderId?._id : replyingTo.senderId;
                   let replyPreviewDisplay = 'Teammate';
-                  if (replyPreviewSenderId === user._id) {
+                  if (user?._id && replyPreviewSenderId === user._id) {
                     replyPreviewDisplay = 'yourself';
                   } else if (currentProject) {
                     const matchedMember = [currentProject.admin, ...(currentProject.collaborators || [])].find(m => m && m._id === replyPreviewSenderId);
-                    if (matchedMember) replyPreviewDisplay = matchedMember.name || matchedMember.email.split('@')[0];
+                    if (matchedMember) replyPreviewDisplay = matchedMember.name || matchedMember.email?.split('@')[0] || 'Teammate';
                   }
                   
                   return (
@@ -1819,35 +2128,34 @@ const ChatApp = () => {
 
               <div style={{ position: 'relative' }}>
                   {(showEmojiPicker || reactionMsgId) && (
-                      <div style={{ position: 'fixed', inset: 0, zIndex: 100000, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.5)', animation: 'fadeIn 0.2s forwards' }} onClick={(e) => { if (e.target === e.currentTarget) { setShowEmojiPicker(false); setReactionMsgId(null); } }}>
-                          <style>{`
-                              .picker-gboard-style .EmojiPickerReact { border: none !important; border-radius: 20px 20px 0 0 !important; background-color: #111827 !important; }
-                              .picker-gboard-style .epr-emoji-category-label { background-color: #111827 !important; color: #94A3B8 !important; }
-                              .picker-gboard-style .epr-search { background-color: #1E293B !important; border-color: #334155 !important; color: #F8FAFC !important; }
-                          `}</style>
-                          <div className="picker-gboard-style" style={{ height: '45vh', width: '100%', animation: 'slideUp 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards' }} onClick={e => e.stopPropagation()}>
-                              <EmojiPicker 
-                                  theme="dark" 
-                                  width="100%" 
-                                  height="100%"
-                                  skinTonesDisabled
-                                  onEmojiClick={(e) => {
-                                      if (reactionMsgId) {
-                                          socket.emit("project_message_reaction", { messageId: reactionMsgId, userId: user._id, reaction: e.emoji, projectId });
-                                          setReactionMsgId(null);
-                                      } else if (textareaRef.current) {
-                                          const start = textareaRef.current.selectionStart;
-                                          const end = textareaRef.current.selectionEnd;
-                                          const text = textareaRef.current.value;
-                                          const newText = text.substring(0, start) + e.emoji + text.substring(end);
-                                          textareaRef.current.value = newText;
-                                          textareaRef.current.selectionStart = textareaRef.current.selectionEnd = start + e.emoji.length;
-                                          updateSendButtonStyles(newText);
-                                      }
-                                  }} 
-                              />
-                          </div>
-                      </div>
+                      <SafeEmojiPicker
+                          onClose={() => {
+                              setShowEmojiPicker(false);
+                              setReactionMsgId(null);
+                          }}
+                          onEmojiSelect={(e) => {
+                              const emojiChar = e?.emoji;
+                              if (!emojiChar) return;
+                              if (reactionMsgId) {
+                                  if (socket && user?._id) {
+                                      socket.emit("project_message_reaction", { messageId: reactionMsgId, userId: user._id, reaction: emojiChar, projectId });
+                                  }
+                                  setReactionMsgId(null);
+                              } else if (textareaRef.current) {
+                                  const start = textareaRef.current.selectionStart ?? (textareaRef.current.value?.length || 0);
+                                  const end = textareaRef.current.selectionEnd ?? start;
+                                  const text = textareaRef.current.value ?? inputText ?? '';
+                                  const newText = text.substring(0, start) + emojiChar + text.substring(end);
+                                  textareaRef.current.value = newText;
+                                  try {
+                                      textareaRef.current.selectionStart = textareaRef.current.selectionEnd = start + emojiChar.length;
+                                  } catch (selErr) {}
+                                  updateSendButtonStyles(newText);
+                              } else {
+                                  updateSendButtonStyles((inputText || '') + emojiChar);
+                              }
+                          }}
+                      />
                   )}
                   <div style={{ backgroundColor: '#111827', display: 'flex', gap: '16px', alignItems: 'center', padding: '12px 16px', borderRadius: replyingTo || editingMessage || pendingImage || pendingVideo ? '0 0 16px 16px' : '100px', border: '1px solid #243044', boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.05)', transition: 'all 0.2s' }}>
                     <span className="icon-btn" onClick={() => setShowEmojiPicker(!showEmojiPicker)} title="Add Emoji" style={{ color: showEmojiPicker ? '#2563EB' : '#64748B', cursor: 'pointer', padding: '6px', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'all 0.2s' }} onMouseEnter={e => { e.currentTarget.style.backgroundColor = '#1E293B'; e.currentTarget.style.color = '#94A3B8'; }} onMouseLeave={e => { e.currentTarget.style.backgroundColor = 'transparent'; e.currentTarget.style.color = showEmojiPicker ? '#2563EB' : '#64748B'; }}>
@@ -1934,10 +2242,18 @@ const ChatApp = () => {
           </div>
 
       {/* TEAM MODAL OVERLAY */}
-      {showTeamModal && <TeamModal onClose={() => setShowTeamModal(false)} />}
+      {showTeamModal && (
+        <SafeErrorBoundary onClose={() => setShowTeamModal(false)}>
+          <TeamModal onClose={() => setShowTeamModal(false)} />
+        </SafeErrorBoundary>
+      )}
       
       {/* ACTIVITY MODAL OVERLAY */}
-      {showActivityModal && <ActiveMembersModal onClose={() => setShowActivityModal(false)} project={currentProject} />}
+      {showActivityModal && (
+        <SafeErrorBoundary onClose={() => setShowActivityModal(false)}>
+          <ActiveMembersModal onClose={() => setShowActivityModal(false)} project={currentProject} />
+        </SafeErrorBoundary>
+      )}
       
       {/* IMAGE ZOOM LIGHTBOX WITH PINCH/ZOOM AND GALLERY SAVE */}
       {showImageLightbox && (
@@ -1990,7 +2306,7 @@ const ChatApp = () => {
                    const activeMsg = messages.find(m => m._id === activeMenuMsgId);
                    if (!activeMsg) return null;
                    const senderId = typeof activeMsg.sender === 'object' ? activeMsg.sender?._id : activeMsg.sender;
-                   const isMine = senderId === user._id;
+                   const isMine = user?._id ? senderId === user._id : false;
 
                    const Item = ({ icon: Icon, label, color = '#F8FAFC', action }) => (
                        <div onPointerDown={(e) => { e.stopPropagation(); setActiveMenuMsgId(null); action(); }} style={{ padding: '16px', display: 'flex', alignItems: 'center', gap: '16px', fontSize: '16px', color, borderRadius: '12px', cursor: 'pointer', userSelect: 'none' }} onTouchStart={(e) => e.currentTarget.style.backgroundColor='rgba(255,255,255,0.05)'} onTouchEnd={(e) => e.currentTarget.style.backgroundColor='transparent'} onTouchCancel={(e) => e.currentTarget.style.backgroundColor='transparent'}>
@@ -2006,13 +2322,15 @@ const ChatApp = () => {
                              {['👍', '❤️', '😂', '😮', '😢', '🙏'].map(emoji => (
                                  <div key={emoji} onClick={(e) => { 
                                       e.stopPropagation();
-                                      socket.emit("project_message_reaction", { messageId: activeMsg._id, userId: user._id, reaction: emoji, projectId });
+                                      if (socket && user?._id && activeMsg?._id) {
+                                        socket.emit("project_message_reaction", { messageId: activeMsg._id, userId: user._id, reaction: emoji, projectId });
+                                      }
                                       setActiveMenuMsgId(null);
                                  }} style={{ fontSize: '26px', cursor: 'pointer', transform: 'scale(1)', transition: 'transform 0.1s' }} onTouchStart={e => e.currentTarget.style.transform='scale(1.2)'} onTouchEnd={e => e.currentTarget.style.transform='scale(1)'} onTouchCancel={e => e.currentTarget.style.transform='scale(1)'}>
                                      {emoji}
                                  </div>
                              ))}
-                             <div onClick={(e) => { e.stopPropagation(); setReactionMsgId(activeMsg._id); setActiveMenuMsgId(null); }} style={{ fontSize: '24px', display: 'flex', alignItems: 'center', justifyContent: 'center', width: '38px', height: '38px', backgroundColor: '#334155', borderRadius: '50%', cursor: 'pointer', color: '#F8FAFC' }} onTouchStart={e => e.currentTarget.style.backgroundColor='#475569'} onTouchEnd={e => e.currentTarget.style.backgroundColor='#334155'}>
+                             <div onClick={(e) => { e.stopPropagation(); if (activeMsg?._id) setReactionMsgId(activeMsg._id); setActiveMenuMsgId(null); }} style={{ fontSize: '24px', display: 'flex', alignItems: 'center', justifyContent: 'center', width: '38px', height: '38px', backgroundColor: '#334155', borderRadius: '50%', cursor: 'pointer', color: '#F8FAFC' }} onTouchStart={e => e.currentTarget.style.backgroundColor='#475569'} onTouchEnd={e => e.currentTarget.style.backgroundColor='#334155'}>
                                  <Plus size={20} />
                              </div>
                          </div>
@@ -2021,63 +2339,13 @@ const ChatApp = () => {
                          {!activeMsg.deleted && <Item icon={Reply} label="Reply" action={() => setReplyingTo({ id: activeMsg._id || activeMsg.id, senderId: typeof activeMsg.sender === 'object' ? (activeMsg.sender?._id || activeMsg.sender?.id) : activeMsg.sender, text: activeMsg.content || activeMsg.text, messageType: activeMsg.messageType, deleted: activeMsg.deleted })} />}
                          {isMine && !activeMsg.deleted && activeMsg.messageType === 'TEXT' && <Item icon={Pencil} label="Edit" action={() => handleStartEdit(activeMsg)} />}
                          {!activeMsg.deleted && <Item icon={Trash2} label="Delete for me" action={() => { deleteMessageLocally(activeMsg._id); }} />}
-                         {isMine && !activeMsg.deleted && <Item icon={Trash2} color="#EF4444" label="Delete for everyone" action={() => { if(window.confirm('Delete message for everyone?')) socket.emit("delete_project_message", { messageId: activeMsg._id, senderId: user._id, projectId }); }} />}
+                         {isMine && !activeMsg.deleted && <Item icon={Trash2} color="#EF4444" label="Delete for everyone" action={() => { if(user?._id && socket && window.confirm('Delete message for everyone?')) socket.emit("delete_project_message", { messageId: activeMsg._id, senderId: user._id, projectId }); }} />}
                        </>
                    );
                 })()}
             </div>
         </div>
       ), document.body)}
-
-      {/* WHATSAPP-STYLE SCROLL TO BOTTOM BADGE */}
-      {showScrollArrow && (
-          <div 
-              onClick={() => {
-                  messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-                  setUnreadScrollCount(0);
-              }}
-              style={{
-                  position: 'absolute',
-                  bottom: '90px',
-                  right: '24px',
-                  width: '42px',
-                  height: '42px',
-                  backgroundColor: '#1E293B',
-                  borderRadius: '50%',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  cursor: 'pointer',
-                  boxShadow: '0 4px 12px rgba(0,0,0,0.5)',
-                  zIndex: 40,
-                  border: '1px solid #334155',
-                  color: '#94A3B8',
-                  transition: 'all 0.2s'
-              }}
-          >
-              <ChevronDown size={24} />
-              {unreadScrollCount > 0 && (
-                  <div style={{
-                      position: 'absolute',
-                      top: '-6px',
-                      right: '-6px',
-                      backgroundColor: '#25D366',
-                      color: '#000',
-                      fontSize: '11px',
-                      fontWeight: 'bold',
-                      width: '20px',
-                      height: '20px',
-                      borderRadius: '50%',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      boxShadow: '0 2px 4px rgba(0,0,0,0.2)'
-                  }}>
-                      {unreadScrollCount}
-                  </div>
-              )}
-          </div>
-      )}
       
       {/* MOBILE EXIT MODAL */}
       {showExitModal && (

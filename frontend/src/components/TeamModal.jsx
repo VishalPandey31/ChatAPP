@@ -36,8 +36,14 @@ const TeamModal = ({ onClose }) => {
     }
   };
 
-  const pendingUsers = users.filter(u => u.approvalStatus === 'PENDING' && u.accountStatus !== 'REMOVED');
-  const currentTeam = users.filter(u => u.accountStatus === 'ACTIVE' && u.approvalStatus === 'APPROVED');
+  const safeUsers = Array.isArray(users) ? users.filter(Boolean) : [];
+  const pendingUsers = safeUsers.filter(u => u.approvalStatus === 'PENDING' && u.accountStatus !== 'REMOVED');
+  const currentTeam = safeUsers.filter(u => u.accountStatus === 'ACTIVE' && u.approvalStatus === 'APPROVED');
+
+  const getInitial = (u) => {
+    const label = u?.email || u?.name || '?';
+    return String(label).charAt(0).toUpperCase() || '?';
+  };
 
   return (
     <div style={{ position: 'fixed', inset: 0, zIndex: 9999, backgroundColor: 'rgba(0,0,0,0.85)', display: 'flex', justifyContent: 'center', alignItems: 'flex-start', padding: '40px 20px', overflowY: 'auto', fontFamily: 'Inter, sans-serif' }}>
@@ -50,6 +56,11 @@ const TeamModal = ({ onClose }) => {
         </div>
 
         <div style={{ padding: '24px' }}>
+          {error && (
+            <div style={{ marginBottom: '16px', padding: '10px 14px', borderRadius: '8px', backgroundColor: 'rgba(239, 68, 68, 0.15)', border: '1px solid rgba(239, 68, 68, 0.4)', color: '#FCA5A5', fontSize: '13px' }}>
+              {error}
+            </div>
+          )}
           {/* STEP 1 */}
           <div style={{ border: '1px solid #1e293b', borderRadius: '12px', padding: '24px', backgroundColor: '#0f172a', marginBottom: '24px' }}>
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#3b82f6', fontSize: '15px', fontWeight: '600', letterSpacing: '0.5px', marginBottom: '24px', textTransform: 'uppercase' }}>
@@ -102,9 +113,9 @@ const TeamModal = ({ onClose }) => {
                 <div key={user._id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', border: '1px solid #1e293b', backgroundColor: '#0f172a', borderRadius: '8px', padding: '16px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                     <div style={{ width: '36px', height: '36px', borderRadius: '50%', backgroundColor: '#3f3f46', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '14px', fontWeight: '600', color: '#d4d4d8' }}>
-                      {user.email[0].toUpperCase()}
+                      {getInitial(user)}
                     </div>
-                    <span style={{ fontSize: '15px', color: '#e2e8f0' }}>{user.email}</span>
+                    <span style={{ fontSize: '15px', color: '#e2e8f0' }}>{user.email || user.name || 'Pending User'}</span>
                   </div>
                   <div style={{ display: 'flex', gap: '8px' }}>
                     <button onClick={() => { updateUserStatus(user._id, 'approve'); socket?.emit('admin:approve-user', user._id); }} style={{ backgroundColor: '#22c55e', color: '#fff', border: 'none', padding: '6px 12px', borderRadius: '4px', fontSize: '12px', cursor: 'pointer', fontWeight: '600' }}>Approve</button>
@@ -130,9 +141,9 @@ const TeamModal = ({ onClose }) => {
                 <div key={user._id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', border: '1px solid #1e293b', backgroundColor: '#0f172a', borderRadius: '8px', padding: '16px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                     <div style={{ width: '36px', height: '36px', borderRadius: '50%', backgroundColor: '#064e3b', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '14px', fontWeight: 'bold', color: '#34d399' }}>
-                      {user.email[0].toUpperCase()}
+                      {getInitial(user)}
                     </div>
-                    <span style={{ fontSize: '15px', color: '#e2e8f0' }}>{user.email}</span>
+                    <span style={{ fontSize: '15px', color: '#e2e8f0' }}>{user.email || user.name || 'Team Member'}</span>
                   </div>
                   <button 
                     onClick={() => { removeUser(user._id); socket?.emit('admin:remove-user', user._id); }}

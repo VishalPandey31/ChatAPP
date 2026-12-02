@@ -1,72 +1,58 @@
 import { create } from 'zustand';
+import { apiFetch } from '../utils/api';
 
-const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:5000';
-
-export const useAdminStore = create((set, get) => ({
+export const useAdminStore = create((set) => ({
     users: [],
     isLoading: false,
     error: null,
     fetchUsers: async () => {
-        set({ isLoading: true });
+        set({ isLoading: true, error: null });
         try {
-            const res = await fetch(`${BACKEND_URL}/api/admin/users`, {
-                credentials: 'include'
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.message);
-            set({ users: data, isLoading: false });
+            const res = await apiFetch('/api/admin/users');
+            const data = await res.json().catch(() => ([]));
+            if (!res.ok) throw new Error(data?.message || 'Failed to fetch team members');
+            set({ users: Array.isArray(data) ? data : [], isLoading: false, error: null });
         } catch (error) {
-            set({ error: error.message, isLoading: false });
+            set({ error: error.message || 'Failed to fetch team members', isLoading: false });
         }
     },
     createUser: async (userData) => {
-        try {
-            const res = await fetch(`${BACKEND_URL}/api/admin/users`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'include',
-                body: JSON.stringify(userData)
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.message);
+        const res = await apiFetch('/api/admin/users', {
+            method: 'POST',
+            body: JSON.stringify(userData)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data?.message || 'Failed to create user');
 
-            set((state) => ({ users: [...state.users, data] }));
-            return data;
-        } catch (error) {
-            throw error;
-        }
+        set((state) => ({
+            users: [...(Array.isArray(state.users) ? state.users : []), data]
+        }));
+        return data;
     },
     updateUserStatus: async (userId, action) => {
-        // action: 'approve' | 'reject' | 'restore'
-        try {
-            const res = await fetch(`${BACKEND_URL}/api/admin/users/${userId}/${action}`, {
-                method: 'PUT',
-                credentials: 'include'
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.message);
+        const res = await apiFetch(`/api/admin/users/${userId}/${action}`, {
+            method: 'PUT'
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data?.message || 'Failed to update user status');
 
+        if (data?.user) {
             set((state) => ({
-                users: state.users.map(u => (u._id === userId ? data.user : u))
+                users: (Array.isArray(state.users) ? state.users : []).map(u => (u && u._id === userId ? data.user : u))
             }));
-        } catch (error) {
-            throw error;
         }
     },
     removeUser: async (userId) => {
-        try {
-            const res = await fetch(`${BACKEND_URL}/api/admin/users/${userId}`, {
-                method: 'DELETE',
-                credentials: 'include'
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.message);
+        const res = await apiFetch(`/api/admin/users/${userId}`, {
+            method: 'DELETE'
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data?.message || 'Failed to remove user');
 
+        if (data?.user) {
             set((state) => ({
-                users: state.users.map(u => (u._id === userId ? data.user : u))
+                users: (Array.isArray(state.users) ? state.users : []).map(u => (u && u._id === userId ? data.user : u))
             }));
-        } catch (error) {
-            throw error;
         }
     }
 }));

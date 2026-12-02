@@ -1,6 +1,7 @@
 import Chat from '../models/Chat.js';
 import Message from '../models/Message.js';
 import Project from '../models/Project.js';
+import mongoose from 'mongoose';
 
 export const getUserChats = async (req, res) => {
     try {
@@ -52,29 +53,36 @@ export const getProjectMessages = async (req, res) => {
 
         let query = { projectId };
         if (before) {
-            if (beforeId) {
-                query.$or = [
-                    { createdAt: { $lt: new Date(before) } },
-                    { createdAt: new Date(before), _id: { $lt: beforeId } }
-                ];
-            } else {
-                query.createdAt = { $lt: new Date(before) };
+            const beforeDate = new Date(before);
+            if (!isNaN(beforeDate.getTime())) {
+                if (beforeId && mongoose.Types.ObjectId.isValid(beforeId)) {
+                    query.$or = [
+                        { createdAt: { $lt: beforeDate } },
+                        { createdAt: beforeDate, _id: { $lt: beforeId } }
+                    ];
+                } else {
+                    query.createdAt = { $lt: beforeDate };
+                }
             }
         } else if (after) {
-            if (afterId) {
-                query.$or = [
-                    { createdAt: { $gt: new Date(after) } },
-                    { createdAt: new Date(after), _id: { $gt: afterId } }
-                ];
-            } else {
-                query.createdAt = { $gt: new Date(after) };
+            const afterDate = new Date(after);
+            if (!isNaN(afterDate.getTime())) {
+                if (afterId && mongoose.Types.ObjectId.isValid(afterId)) {
+                    query.$or = [
+                        { createdAt: { $gt: afterDate } },
+                        { createdAt: afterDate, _id: { $gt: afterId } }
+                    ];
+                } else {
+                    query.createdAt = { $gt: afterDate };
+                }
             }
         }
 
         const messages = await Message.find(query)
             .select('sender receiver projectId content iv encryptionVersion messageType replyTo clientMessageId edited deleted reactions status createdAt callMeta senderKeyId recipientKeyId')
             .populate('sender', 'name email profilePicture')
-            .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted', populate: { path: 'sender', select: 'name email' } })
+            .populate('receiver', 'name email profilePicture')
+            .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt', populate: { path: 'sender', select: 'name email' } })
             .sort({ createdAt: -1, _id: -1 })
             .limit(limit)
             .lean();
