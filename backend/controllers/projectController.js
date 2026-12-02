@@ -1,6 +1,7 @@
 import Project from '../models/Project.js';
 import User from '../models/User.js';
 import Message from '../models/Message.js';
+import mongoose from 'mongoose';
 
 export const createProject = async (req, res) => {
     try {
@@ -60,13 +61,15 @@ export const getProjects = async (req, res) => {
             );
         }
 
-        console.log(`[Projects] Fetching all projects for user: ${userId}`);
+        console.log(`[Projects] Fetching projects for user: ${userId}`);
 
-        // Return all projects for active users, sorted newest first
-        const projects = await Project.find({})
+        // Strict Membership Isolation: Return only projects where this user is admin or collaborator
+        const projects = await Project.find({
+            $or: [{ admin: userId }, { collaborators: userId }]
+        })
             .sort({ createdAt: -1 })
-            .populate('admin', 'email name profilePicture lastSeen role publicKey')
-            .populate('collaborators', 'email name profilePicture lastSeen role publicKey');
+            .populate('admin', 'email name lastSeen role publicKey')
+            .populate('collaborators', 'email name lastSeen role publicKey');
 
         console.log(`[Projects] Found ${projects.length} project(s) for user: ${userId}`);
         res.status(200).json(projects);
@@ -79,6 +82,7 @@ export const getProjects = async (req, res) => {
 export const deleteProject = async (req, res) => {
     try {
         const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ message: 'Invalid project ID' });
         const project = await Project.findById(id);
         if (!project) return res.status(404).json({ message: 'Project not found' });
 
@@ -99,10 +103,10 @@ export const deleteProject = async (req, res) => {
 
         console.log(`[Projects] Project ${id} deleted by user ${req.user._id}`);
 
-        // Broadcast real-time deletion event to all connected sockets
+        // Broadcast real-time deletion event strictly to the project room
         const io = req.app.get('io');
         if (io) {
-            io.emit('project:deleted', { projectId: id });
+            io.to(id).emit('project:deleted', { projectId: id });
         }
 
         res.status(200).json({ message: 'Project and associated messages deleted successfully', projectId: id });
@@ -115,19 +119,28 @@ export const deleteProject = async (req, res) => {
 export const toggleScreenshotProtection = async (req, res) => {
     try {
         const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ message: 'Invalid project ID' });
         const project = await Project.findById(id);
         if (!project) return res.status(404).json({ message: 'Project not found' });
+
+        const userIdStr = req.user._id.toString();
+        const isMember = req.user.role === 'ADMIN' ||
+            (project.admin && project.admin.toString() === userIdStr) ||
+            (Array.isArray(project.collaborators) && project.collaborators.some(c => c && c.toString() === userIdStr));
+        if (!isMember) {
+            return res.status(403).json({ message: 'Unauthorized to modify this project' });
+        }
 
         project.screenshotProtectionEnabled = !project.screenshotProtectionEnabled;
         await project.save();
 
         const populatedProject = await Project.findById(id)
-            .populate('admin', 'email name profilePicture lastSeen role publicKey')
-            .populate('collaborators', 'email name profilePicture lastSeen role publicKey');
+            .populate('admin', 'email name lastSeen role publicKey')
+            .populate('collaborators', 'email name lastSeen role publicKey');
 
         const io = req.app.get('io');
         if (io) {
-            io.emit('project:updated', populatedProject);
+            io.to(id).emit('project:updated', populatedProject);
         }
 
         res.status(200).json(populatedProject);

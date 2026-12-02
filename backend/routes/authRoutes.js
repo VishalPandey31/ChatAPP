@@ -15,7 +15,7 @@ import {
     toggleAntiSnatch,
     unlockWithPassword
 } from '../controllers/authController.js';
-import { authenticateUser } from '../middleware/auth.js';
+import { authenticateUser, requireApprovedUser } from '../middleware/auth.js';
 
 const router = express.Router();
 
@@ -25,19 +25,19 @@ router.post('/user/login', loginUser);
 router.post('/logout', logout);
 router.get('/me', authenticateUser, getMe);
 
-// E2EE Public Key Routes
-router.post('/keys/upload', authenticateUser, uploadPublicKey);       // Upload my public key
-router.get('/keys/:userId', authenticateUser, getPublicKey);           // Fetch someone's public key
+// E2EE Public Key Routes (Strictly approved active members only)
+router.post('/keys/upload', authenticateUser, requireApprovedUser, uploadPublicKey);       // Upload my public key
+router.get('/keys/:userId', authenticateUser, requireApprovedUser, getPublicKey);           // Fetch someone's public key
 
 // E2EE Encrypted Key Ring Backup Routes
-router.post('/keys/backup', authenticateUser, uploadEncryptedKeyRing);
-router.get('/keys/backup', authenticateUser, getEncryptedKeyRing);
+router.post('/keys/backup', authenticateUser, requireApprovedUser, uploadEncryptedKeyRing);
+router.get('/keys/backup', authenticateUser, requireApprovedUser, getEncryptedKeyRing);
 
 // Face Biometric & Couple Anti-Snatch Routes
-router.post('/face/register', authenticateUser, saveFaceProfile);
-router.get('/face/profile', authenticateUser, getFaceProfile);
-router.delete('/face/profile', authenticateUser, deleteFaceProfile);
-router.post('/face/toggle', authenticateUser, toggleAntiSnatch);
-router.post('/face/unlock-password', authenticateUser, unlockWithPassword);
+router.post('/face/register', authenticateUser, requireApprovedUser, saveFaceProfile);
+router.get('/face/profile', authenticateUser, requireApprovedUser, getFaceProfile);
+router.delete('/face/profile', authenticateUser, requireApprovedUser, deleteFaceProfile);
+router.post('/face/toggle', authenticateUser, requireApprovedUser, toggleAntiSnatch);
+router.post('/face/unlock-password', authenticateUser, requireApprovedUser, unlockWithPassword);
 
 export default router;

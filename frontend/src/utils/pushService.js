@@ -1,3 +1,4 @@
+import { getAuthToken } from './api';
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:5000';
 
 export async function subscribeToPushNotifications() {
@@ -56,7 +57,7 @@ export async function subscribeToPushNotifications() {
         }
 
         // Post subscription to backend with Bearer token header + cookies
-        const token = localStorage.getItem('token');
+        const token = getAuthToken();
         const headers = {
             'Content-Type': 'application/json'
         };

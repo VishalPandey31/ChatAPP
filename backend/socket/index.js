@@ -2,6 +2,8 @@ import User from '../models/User.js';
 import Message from '../models/Message.js';
 import Chat from '../models/Chat.js';
 import Project from '../models/Project.js';
+import mongoose from 'mongoose';
+import cookie from 'cookie';
 import webpush from 'web-push';
 import jwt from 'jsonwebtoken';
 import dotenv from 'dotenv';
@@ -15,6 +17,34 @@ webpush.setVapidDetails(
 
 let connectedUsers = new Map(); // socket.id -> userId
 let userSockets = new Map(); // userId -> Set of socket.id
+const projectMembershipCache = new Map(); // `${projectId}:${userId}` -> { allowed, ts }
+
+async function isProjectMember(projectId, userId) {
+    if (!projectId || !userId) return false;
+    const pid = String(projectId);
+    const uid = String(userId);
+    if (!mongoose.Types.ObjectId.isValid(pid) || !mongoose.Types.ObjectId.isValid(uid)) {
+        return false;
+    }
+
+    const cacheKey = `${pid}:${uid}`;
+    const cached = projectMembershipCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts < 15000)) {
+        return cached.allowed;
+    }
+
+    try {
+        const exists = await Project.exists({
+            _id: pid,
+            $or: [{ admin: uid }, { collaborators: uid }]
+        });
+        const allowed = Boolean(exists);
+        projectMembershipCache.set(cacheKey, { allowed, ts: Date.now() });
+        return allowed;
+    } catch (e) {
+        return false;
+    }
+}
 
 const formatDuration = (secs) => {
     if (!secs || secs < 1) return '0 secs';
@@ -25,100 +55,118 @@ const formatDuration = (secs) => {
 };
 
 export const socketHandler = (io) => {
-    // Handshake Authentication: Pre-identify socket before connection event
-    io.use((socket, next) => {
+    // Strict JWT Handshake Authentication: Reject any unauthenticated or removed sockets
+    io.use(async (socket, next) => {
         try {
-            const rawUserId = socket.handshake.auth?.userId || socket.handshake.query?.userId;
-            const token = socket.handshake.auth?.token || socket.handshake.headers?.authorization?.split(' ')[1];
-            
-            let authenticatedId = rawUserId;
-            if (token && process.env.JWT_SECRET) {
+            if (!process.env.JWT_SECRET) {
+                return next(new Error('Server configuration error'));
+            }
+
+            let token = socket.handshake.auth?.token || socket.handshake.headers?.authorization?.split(' ')[1];
+            if (!token && socket.handshake.headers?.cookie) {
                 try {
-                    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-                    if (decoded && decoded.userId) {
-                        authenticatedId = decoded.userId;
-                    }
-                } catch (e) {
-                    // Fall back to rawUserId if query was passed
-                }
+                    const parsedCookies = cookie.parse(socket.handshake.headers.cookie);
+                    token = parsedCookies.token;
+                } catch (e) {}
             }
-            if (authenticatedId) {
-                socket.userId = String(authenticatedId);
+
+            if (!token || typeof token !== 'string') {
+                return next(new Error('Authentication error: Token required'));
             }
+
+            const decoded = jwt.verify(token, process.env.JWT_SECRET);
+            if (!decoded || !decoded.userId) {
+                return next(new Error('Authentication error: Invalid token'));
+            }
+
+            const user = await User.findById(decoded.userId)
+                .select('role approvalStatus accountStatus name')
+                .lean();
+
+            if (!user || user.accountStatus !== 'ACTIVE') {
+                return next(new Error('Authentication error: Account inactive or removed'));
+            }
+
+            socket.userId = String(user._id);
+            socket.userRole = user.role;
+            socket.isApproved = (user.role === 'ADMIN' || user.approvalStatus === 'APPROVED');
             next();
         } catch (err) {
-            next();
+            return next(new Error('Authentication error: ' + err.message));
         }
     });
 
     io.on("connection", (socket) => {
-        // Pre-register user immediately upon connection if known from handshake
-        if (socket.userId) {
-            connectedUsers.set(socket.id, socket.userId);
-            if (!userSockets.has(socket.userId)) {
-                userSockets.set(socket.userId, new Set());
-                socket.broadcast.emit("user_status", { userId: socket.userId, status: "online" });
-            }
-            userSockets.get(socket.userId).add(socket.id);
+        const authUserId = socket.userId;
+        if (!authUserId) {
+            socket.disconnect(true);
+            return;
         }
 
-        // When a user logs in and establishes connection
-        socket.on("join", async (rawUserId) => {
-            if (!rawUserId) return;
-            const userId = String(rawUserId);
-            connectedUsers.set(socket.id, userId);
-            socket.userId = userId;
+        // Register authenticated socket immediately
+        connectedUsers.set(socket.id, authUserId);
+        if (!userSockets.has(authUserId)) {
+            userSockets.set(authUserId, new Set());
+            socket.broadcast.emit("user_status", { userId: authUserId, status: "online" });
+        }
+        userSockets.get(authUserId).add(socket.id);
 
-            if (!userSockets.has(userId)) {
-                userSockets.set(userId, new Set());
-                // Broadcast online status since this is a new device online
-                socket.broadcast.emit("user_status", { userId, status: "online" });
+        // Client join confirmation — strictly bound to JWT-verified socket.userId
+        socket.on("join", async () => {
+            connectedUsers.set(socket.id, authUserId);
+            if (!userSockets.has(authUserId)) {
+                userSockets.set(authUserId, new Set());
+                socket.broadcast.emit("user_status", { userId: authUserId, status: "online" });
             }
-            userSockets.get(userId).add(socket.id);
+            userSockets.get(authUserId).add(socket.id);
 
-            // Send the complete list of currently online users to the user who just joined
-            const currentOnlineUsers = Array.from(userSockets.keys());
-            socket.emit("initial_online_users", currentOnlineUsers);
+            if (socket.isApproved) {
+                const currentOnlineUsers = Array.from(userSockets.keys());
+                socket.emit("initial_online_users", currentOnlineUsers);
+            }
         });
 
         // Triggered by the Active Members Modal Refresh button
         socket.on("get_online_users", () => {
+            if (!socket.isApproved) return;
             const currentOnlineUsers = Array.from(userSockets.keys());
             socket.emit("initial_online_users", currentOnlineUsers);
         });
 
         // Explicit presence check (solves missed broadcast/background issues)
         socket.on("check_presence", async (targetId) => {
-            if (!targetId) return;
-            const isOnline = userSockets.has(targetId);
+            if (!socket.isApproved || !targetId || !mongoose.Types.ObjectId.isValid(String(targetId))) return;
+            const targetStr = String(targetId);
+            const isOnline = userSockets.has(targetStr);
             if (isOnline) {
-                socket.emit("user_status", { userId: targetId, status: "online" });
+                socket.emit("user_status", { userId: targetStr, status: "online" });
             } else {
-                const user = await User.findById(targetId).select('lastSeen');
+                const user = await User.findById(targetStr).select('lastSeen').lean();
                 if (user) {
-                    socket.emit("user_status", { userId: targetId, status: "offline", lastSeen: user.lastSeen });
+                    socket.emit("user_status", { userId: targetStr, status: "offline", lastSeen: user.lastSeen });
                 }
             }
         });
 
         // Admin Approval Request
         socket.on("user:approval-request", async (data) => {
-            // Find all admins
-            const admins = await User.find({ role: 'ADMIN' });
-            admins.forEach(admin => {
-                const adminSocketIds = userSockets.get(admin._id.toString());
-                if (adminSocketIds) {
-                    // adminSocketIds is a Set — iterate each socket ID
-                    adminSocketIds.forEach(socketId => {
-                        io.to(socketId).emit("new_approval_request", data);
-                    });
-                }
-            });
+            try {
+                const admins = await User.find({ role: 'ADMIN', accountStatus: 'ACTIVE' }).select('_id').lean();
+                admins.forEach(admin => {
+                    const adminSocketIds = userSockets.get(admin._id.toString());
+                    if (adminSocketIds) {
+                        adminSocketIds.forEach(socketId => {
+                            io.to(socketId).emit("new_approval_request", { ...(data || {}), userId: authUserId });
+                        });
+                    }
+                });
+            } catch (e) {}
         });
 
-        // Admin Approves User
+        // Admin Approves User (Strictly Admin Only)
         socket.on("admin:approve-user", (userId) => {
-            const targetSockets = userSockets.get(userId);
+            if (socket.userRole !== 'ADMIN' || !userId) return;
+            const targetSockets = userSockets.get(String(userId));
             if (targetSockets) {
                 targetSockets.forEach(socketId => {
                     io.to(socketId).emit("user:approval-approved", { message: "Account approved" });
@@ -126,9 +174,10 @@ export const socketHandler = (io) => {
             }
         });
 
-        // Admin Rejects User
+        // Admin Rejects User (Strictly Admin Only)
         socket.on("admin:reject-user", (userId) => {
-            const targetSockets = userSockets.get(userId);
+            if (socket.userRole !== 'ADMIN' || !userId) return;
+            const targetSockets = userSockets.get(String(userId));
             if (targetSockets) {
                 targetSockets.forEach(socketId => {
                     io.to(socketId).emit("user:approval-rejected", { message: "Account rejected" });
@@ -136,9 +185,10 @@ export const socketHandler = (io) => {
             }
         });
 
-        // Admin Removes User
+        // Admin Removes User (Strictly Admin Only)
         socket.on("admin:remove-user", (userId) => {
-            const targetSockets = userSockets.get(userId);
+            if (socket.userRole !== 'ADMIN' || !userId) return;
+            const targetSockets = userSockets.get(String(userId));
             if (targetSockets) {
                 targetSockets.forEach(socketId => {
                     io.to(socketId).emit("user:removed", { message: "Account removed by administrator" });
@@ -148,24 +198,16 @@ export const socketHandler = (io) => {
 
         // Direct Messaging - 1-to-1
         socket.on("send_message", async (data) => {
-            // data: { senderId, receiverId, content, messageType, iv, encryptionVersion, senderKeyId, recipientKeyId }
-
             try {
-                const { senderId, receiverId, content, messageType, iv, encryptionVersion, senderKeyId, recipientKeyId } = data;
+                if (!socket.isApproved || !data) return;
+                const { receiverId, content, messageType, iv, encryptionVersion, senderKeyId, recipientKeyId } = data;
+                const senderId = authUserId; // Always enforce JWT identity
 
-                // Verify both sender & receiver are allowed
-                const sender = await User.findById(senderId);
-                const receiver = await User.findById(receiverId);
+                if (!receiverId || !mongoose.Types.ObjectId.isValid(String(receiverId))) return;
+                if (typeof content !== 'string' || !content) return;
 
-                if (!sender || !receiver) return;
-
-                /* 
-                // Security check disabled: Allow standard users to chat without admin approval
-                if (sender.role === 'USER' && (sender.approvalStatus !== 'APPROVED' || sender.accountStatus !== 'ACTIVE')) {
-                    socket.emit("message_error", { error: "Sender is not approved or active" });
-                    return;
-                }
-                */
+                const receiver = await User.findById(receiverId).select('_id accountStatus approvalStatus pushSubscriptions');
+                if (!receiver || receiver.accountStatus !== 'ACTIVE') return;
 
                 const msg = await Message.create({
                     sender: senderId,
@@ -178,7 +220,6 @@ export const socketHandler = (io) => {
                     recipientKeyId: recipientKeyId || null
                 });
 
-                // Find or create Chat
                 let chat = await Chat.findOne({
                     participants: { $all: [senderId, receiverId] }
                 });
@@ -193,15 +234,13 @@ export const socketHandler = (io) => {
                     await chat.save();
                 }
 
-                // Notify Receiver
-                const receiverSockets = userSockets.get(receiverId);
+                const receiverSockets = userSockets.get(String(receiverId));
                 if (receiverSockets) {
                     receiverSockets.forEach(socketId => {
                         io.to(socketId).emit("receive_message", msg);
                     });
                 }
 
-                // Push Notification Trigger
                 if (String(receiverId) !== String(senderId) && receiver.pushSubscriptions && receiver.pushSubscriptions.length > 0) {
                     const payload = JSON.stringify({
                         title: 'ChatApp',
@@ -217,7 +256,6 @@ export const socketHandler = (io) => {
                             validSubs.push(sub);
                         } catch (error) {
                             console.error("WebPush send_message error:", error.statusCode || error);
-                            // 410 Gone, 404 Not Found, 401 Unauthorized, 400 Bad Request all signify invalid/stale sub
                             if (error.statusCode === 410 || error.statusCode === 404 || error.statusCode === 401 || error.statusCode === 400) {
                                 changed = true;
                             } else {
@@ -231,50 +269,46 @@ export const socketHandler = (io) => {
                     }
                 }
 
-                // Notify Sender (for ack)
                 socket.emit("message_sent", msg);
-
             } catch (err) {
                 console.error("Socket error on send_message:", err);
             }
         });
 
-        // Project Group Messaging
-        socket.on("join_project", (projectId) => {
-            socket.join(projectId);
+        // Project Group Messaging — Strictly verified members only
+        socket.on("join_project", async (projectId) => {
+            if (!socket.isApproved || !projectId) return;
+            const allowed = await isProjectMember(projectId, authUserId);
+            if (allowed) {
+                socket.join(String(projectId));
+            }
         });
 
         socket.on("send_project_message", async (data, callback) => {
             try {
+                if (!socket.isApproved || !data) {
+                    if (typeof callback === 'function') callback({ status: 'error', error: 'Unauthorized account' });
+                    return;
+                }
+
                 const { senderId, projectId, content, messageType, replyTo, clientMessageId, iv, encryptionVersion, senderKeyId, recipientKeyId, selfDestructDuration, viewOnce } = data;
 
-                // Security: Validate the senderId matches the authenticated socket user
-                let authenticatedUserId = connectedUsers.get(socket.id) || socket.userId || socket.handshake.auth?.userId || socket.handshake.query?.userId;
-                if (!authenticatedUserId && senderId) {
-                    authenticatedUserId = String(senderId);
-                    connectedUsers.set(socket.id, authenticatedUserId);
-                    socket.userId = authenticatedUserId;
-                    if (!userSockets.has(authenticatedUserId)) {
-                        userSockets.set(authenticatedUserId, new Set());
-                    }
-                    userSockets.get(authenticatedUserId).add(socket.id);
-                }
-                if (!authenticatedUserId || String(authenticatedUserId) !== String(senderId)) {
-                    console.warn('[Security] Blocked spoofed senderId from socket:', socket.id, 'auth:', authenticatedUserId, 'sender:', senderId);
+                // Strictly enforce senderId matches JWT-verified authUserId
+                if (senderId && String(senderId) !== authUserId) {
+                    console.warn('[Security] Blocked spoofed senderId from socket:', socket.id, 'auth:', authUserId, 'sender:', senderId);
                     if (typeof callback === 'function') callback({ status: 'error', error: 'Unauthorized sender' });
                     return;
                 }
 
-                // Ensure socket is joined to the project room
-                if (projectId) {
-                    socket.join(projectId);
-                }
-
-                const sender = await User.findById(senderId);
-                if (!sender || !projectId) {
-                    if (typeof callback === 'function') callback({ status: 'error', error: 'Invalid sender or project' });
+                const effectiveSenderId = authUserId;
+                const allowed = await isProjectMember(projectId, effectiveSenderId);
+                if (!allowed) {
+                    if (typeof callback === 'function') callback({ status: 'error', error: 'Unauthorized project access' });
                     return;
                 }
+
+                // Ensure socket is joined to the verified project room
+                socket.join(String(projectId));
 
                 // Resolve receiver for project message if not provided
                 let effectiveReceiverId = data.receiverId || null;
@@ -283,20 +317,19 @@ export const socketHandler = (io) => {
                         const proj = await Project.findById(projectId).select('admin collaborators').lean();
                         if (proj) {
                             const allMembers = [proj.admin, ...(proj.collaborators || [])].filter(Boolean);
-                            const other = allMembers.find(m => String(m) !== String(senderId));
+                            const other = allMembers.find(m => String(m) !== effectiveSenderId);
                             if (other) effectiveReceiverId = other;
                         }
                     } catch (e) {}
                 }
 
-                // Create message — now with E2EE ciphertext, key version, and self-destruct / view-once
                 let msgData = {
-                    sender: senderId,
+                    sender: effectiveSenderId,
                     receiver: effectiveReceiverId || undefined,
                     projectId: projectId,
-                    content,                                          // ciphertext (Base64) or plaintext for images/legacy
-                    iv: iv || null,                                   // Base64 IV for AES-GCM
-                    encryptionVersion: encryptionVersion || 0,        // 0 = legacy, 1 = AES-GCM E2EE
+                    content,
+                    iv: iv || null,
+                    encryptionVersion: encryptionVersion || 0,
                     senderKeyId: senderKeyId || null,
                     recipientKeyId: recipientKeyId || null,
                     messageType: messageType || 'TEXT',
@@ -305,11 +338,11 @@ export const socketHandler = (io) => {
                     viewOnce: Boolean(viewOnce),
                     viewed: false
                 };
-                if (replyTo) {
+                if (replyTo && mongoose.Types.ObjectId.isValid(String(replyTo))) {
                     msgData.replyTo = replyTo;
                 }
                 if (clientMessageId) {
-                    msgData.clientMessageId = clientMessageId;
+                    msgData.clientMessageId = String(clientMessageId);
                 }
 
                 let msg;
@@ -318,7 +351,7 @@ export const socketHandler = (io) => {
                     msg = await Message.create(msgData);
                 } catch (createErr) {
                     if (createErr.code === 11000 && clientMessageId) {
-                        msg = await Message.findOne({ clientMessageId });
+                        msg = await Message.findOne({ clientMessageId: String(clientMessageId) });
                         if (!msg) throw createErr;
                         isDuplicateReplay = true;
                     } else {
@@ -326,17 +359,14 @@ export const socketHandler = (io) => {
                     }
                 }
 
-                // Populate sender, receiver, and replyTo for frontend preview in real-time
                 msg = await msg.populate('sender', 'name email profilePicture');
                 msg = await msg.populate('receiver', 'name email profilePicture');
                 msg = await msg.populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt', populate: { path: 'sender', select: 'name email' } });
 
                 if (!isDuplicateReplay) {
-                    // Emit to designated project room ONLY if this wasn't a client timeout retry
-                    io.to(projectId).emit("receive_project_message", msg);
+                    io.to(String(projectId)).emit("receive_project_message", msg);
                 }
 
-                // INSTANT ACKNOWLEDGMENT (<5ms) - NEVER block on push notification network calls
                 if (typeof callback === 'function') {
                     callback({ status: 'ok', messageId: msg._id });
                 }
@@ -345,20 +375,15 @@ export const socketHandler = (io) => {
                 if (!isDuplicateReplay) {
                     (async () => {
                         try {
-                            const project = await Project.findById(projectId).populate('collaborators').populate('admin').lean();
+                            const project = await Project.findById(projectId).populate('collaborators', '_id').populate('admin', '_id').lean();
                             if (project) {
-                                const effectiveSenderId = String(authenticatedUserId || senderId);
                                 const memberMap = new Map();
                                 if (project.admin) {
-                                    const adminId = String(project.admin._id || project.admin);
-                                    memberMap.set(adminId, project.admin);
+                                    memberMap.set(String(project.admin._id || project.admin), project.admin);
                                 }
                                 if (Array.isArray(project.collaborators)) {
                                     project.collaborators.forEach(c => {
-                                        if (c) {
-                                            const cId = String(c._id || c);
-                                            memberMap.set(cId, c);
-                                        }
+                                        if (c) memberMap.set(String(c._id || c), c);
                                     });
                                 }
                                 // STRICT GUARANTEE: Never include the sender in receivers
@@ -428,16 +453,29 @@ export const socketHandler = (io) => {
             }
         });
 
-        socket.on("clear_project_chat", (projectId) => {
-            io.to(projectId).emit("chat_cleared");
+        socket.on("clear_project_chat", async (projectId) => {
+            if (!socket.isApproved || !projectId) return;
+            const proj = await Project.findById(projectId).select('admin').lean();
+            if (proj && (socket.userRole === 'ADMIN' || String(proj.admin) === authUserId)) {
+                io.to(String(projectId)).emit("chat_cleared");
+            }
         });
 
-        // Project Message Edit
+        // Project Message Edit (Sender Ownership Enforced)
         socket.on("edit_project_message", async (data, callback) => {
             try {
-                const { messageId, senderId, newContent, newIv, encryptionVersion, projectId } = data;
+                if (!socket.isApproved || !data) {
+                    if (typeof callback === 'function') callback({ status: 'error', message: 'Unauthorized' });
+                    return;
+                }
+                const { messageId, newContent, newIv, encryptionVersion } = data;
+                if (!mongoose.Types.ObjectId.isValid(String(messageId))) {
+                    if (typeof callback === 'function') callback({ status: 'error', message: 'Invalid message ID' });
+                    return;
+                }
+
                 const msg = await Message.findById(messageId);
-                if (msg && msg.sender.toString() === senderId && !msg.deleted) {
+                if (msg && msg.sender.toString() === authUserId && !msg.deleted) {
                     msg.content = newContent;
                     if (newIv !== undefined) msg.iv = newIv;
                     if (encryptionVersion !== undefined) msg.encryptionVersion = encryptionVersion;
@@ -446,8 +484,8 @@ export const socketHandler = (io) => {
                     await msg.save();
                     const populatedMsg = await Message.findById(messageId)
                         .populate('sender', 'name email profilePicture')
-                        .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted', populate: { path: 'sender', select: 'name email' } });
-                    io.to(projectId).emit("message_edited", populatedMsg);
+                        .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt', populate: { path: 'sender', select: 'name email' } });
+                    io.to(String(msg.projectId)).emit("message_edited", populatedMsg);
                     if (typeof callback === 'function') callback({ status: 'ok', message: populatedMsg });
                 } else {
                     if (typeof callback === 'function') callback({ status: 'error', message: 'Message not found or not editable' });
@@ -458,101 +496,123 @@ export const socketHandler = (io) => {
             }
         });
 
-        // Project Message Delete
+        // Project Message Delete (Sender Ownership Enforced)
         socket.on("delete_project_message", async (data) => {
             try {
-                const { messageId, senderId, projectId } = data;
+                if (!socket.isApproved || !data) return;
+                const { messageId } = data;
+                if (!mongoose.Types.ObjectId.isValid(String(messageId))) return;
+
                 const msg = await Message.findById(messageId);
-                if (msg && msg.sender.toString() === senderId) {
+                if (msg && msg.sender.toString() === authUserId) {
                     msg.deleted = true;
                     msg.deletedAt = new Date();
                     msg.content = "This message was deleted";
                     await msg.save();
-                    io.to(projectId).emit("message_deleted", { messageId, projectId });
+                    io.to(String(msg.projectId)).emit("message_deleted", { messageId, projectId: String(msg.projectId) });
                 }
             } catch (err) { console.error("Delete error:", err); }
         });
 
-        // Project Message Reaction
+        // Project Message Reaction (Project Membership Enforced)
         socket.on("project_message_reaction", async (data) => {
             try {
-                const { messageId, userId, reaction, projectId } = data;
+                if (!socket.isApproved || !data) return;
+                const { messageId, reaction } = data;
+                if (!mongoose.Types.ObjectId.isValid(String(messageId)) || typeof reaction !== 'string') return;
+
                 const msg = await Message.findById(messageId);
-                if (msg && !msg.deleted) {
-                    // check if user already reacted
-                    const existingIndex = msg.reactions.findIndex(r => r.user.toString() === userId);
-                    if (existingIndex > -1) {
-                        if (msg.reactions[existingIndex].reaction === reaction) {
-                            // toggle off
-                            msg.reactions.splice(existingIndex, 1);
-                        } else {
-                            // change reaction
-                            msg.reactions[existingIndex].reaction = reaction;
-                        }
+                if (!msg || msg.deleted) return;
+                const allowed = await isProjectMember(msg.projectId, authUserId);
+                if (!allowed) return;
+
+                const existingIndex = msg.reactions.findIndex(r => r.user.toString() === authUserId);
+                if (existingIndex > -1) {
+                    if (msg.reactions[existingIndex].reaction === reaction) {
+                        msg.reactions.splice(existingIndex, 1);
                     } else {
-                        // add reaction
-                        msg.reactions.push({ user: userId, reaction });
+                        msg.reactions[existingIndex].reaction = reaction;
                     }
-                    await msg.save();
-                    const populatedMsg = await Message.findById(messageId)
-                        .populate('sender', 'name email profilePicture')
-                        .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted', populate: { path: 'sender', select: 'name email' } });
-                    io.to(projectId).emit("message_reaction_updated", populatedMsg);
+                } else {
+                    msg.reactions.push({ user: authUserId, reaction });
                 }
+                await msg.save();
+                const populatedMsg = await Message.findById(messageId)
+                    .populate('sender', 'name email profilePicture')
+                    .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt', populate: { path: 'sender', select: 'name email' } });
+                io.to(String(msg.projectId)).emit("message_reaction_updated", populatedMsg);
             } catch (err) { console.error("Reaction error:", err); }
         });
 
         // Ticks - Delivered & Seen for Project
         socket.on("project_message_delivered", async (data) => {
             try {
-                const { messageId, projectId, receiverId } = data;
+                if (!socket.isApproved || !data) return;
+                const { messageId } = data;
+                if (!mongoose.Types.ObjectId.isValid(String(messageId))) return;
+
                 const msg = await Message.findById(messageId);
-                if (msg && msg.sender.toString() !== receiverId && msg.status === 'SENT') {
-                    msg.status = 'DELIVERED';
-                    await msg.save();
-                    io.to(projectId).emit("message_status_update", { messageId, status: 'DELIVERED', projectId });
-                }
+                if (!msg || msg.sender.toString() === authUserId || msg.status !== 'SENT') return;
+                const allowed = await isProjectMember(msg.projectId, authUserId);
+                if (!allowed) return;
+
+                msg.status = 'DELIVERED';
+                await msg.save();
+                io.to(String(msg.projectId)).emit("message_status_update", { messageId, status: 'DELIVERED', projectId: String(msg.projectId) });
             } catch (err) { }
         });
 
         socket.on("project_messages_seen", async (data) => {
             try {
-                const { projectId, userId } = data;
-                // update all messages in project where status is not READ and sender is not userId
+                if (!socket.isApproved || !data?.projectId) return;
+                const { projectId } = data;
+                const allowed = await isProjectMember(projectId, authUserId);
+                if (!allowed) return;
+
                 await Message.updateMany(
-                    { projectId, sender: { $ne: userId }, status: { $ne: 'READ' } },
+                    { projectId, sender: { $ne: authUserId }, status: { $ne: 'READ' } },
                     { $set: { status: 'READ' } }
                 );
-                io.to(projectId).emit("project_status_read", { projectId, readerId: userId });
+                io.to(String(projectId)).emit("project_status_read", { projectId, readerId: authUserId });
             } catch (err) { }
         });
 
         // Project Typing
-        socket.on("typing_project", ({ senderId, projectId, name }) => {
-            socket.to(projectId).emit("display_typing_project", { senderId, projectId, name });
+        socket.on("typing_project", async ({ projectId, name }) => {
+            if (!socket.isApproved || !projectId) return;
+            const allowed = await isProjectMember(projectId, authUserId);
+            if (allowed) {
+                socket.to(String(projectId)).emit("display_typing_project", { senderId: authUserId, projectId, name });
+            }
         });
 
-        socket.on("stop_typing_project", ({ senderId, projectId }) => {
-            socket.to(projectId).emit("hide_typing_project", { senderId, projectId });
+        socket.on("stop_typing_project", async ({ projectId }) => {
+            if (!socket.isApproved || !projectId) return;
+            const allowed = await isProjectMember(projectId, authUserId);
+            if (allowed) {
+                socket.to(String(projectId)).emit("hide_typing_project", { senderId: authUserId, projectId });
+            }
         });
 
-        socket.on("typing", ({ senderId, receiverId }) => {
-            const receiverSockets = userSockets.get(receiverId);
+        socket.on("typing", ({ receiverId }) => {
+            if (!socket.isApproved || !receiverId) return;
+            const receiverSockets = userSockets.get(String(receiverId));
             if (receiverSockets) {
                 receiverSockets.forEach(socketId => {
-                    io.to(socketId).emit("display_typing", { senderId });
+                    io.to(socketId).emit("display_typing", { senderId: authUserId });
                 });
             }
         });
 
-        // Voice & Video Call Signaling
+        // Voice & Video Call Signaling (JWT-verified identity)
         socket.on("call-user", async (data) => {
-            const { callerId, receiverId, callId, callerName, callerAvatar, callerEmail, callType } = data;
-            const receiverSockets = userSockets.get(receiverId);
+            if (!socket.isApproved || !data) return;
+            const { receiverId, callId, callerName, callerAvatar, callerEmail, callType } = data;
+            const receiverSockets = userSockets.get(String(receiverId));
             if (receiverSockets && receiverSockets.size > 0) {
                 receiverSockets.forEach(socketId => {
                     io.to(socketId).emit("incoming-call", { 
-                        callerId, 
+                        callerId: authUserId, 
                         callerName, 
                         callerAvatar, 
                         callerEmail, 
@@ -566,28 +626,31 @@ export const socketHandler = (io) => {
         });
 
         socket.on("accept-call", (data) => {
-            const { callerId, receiverId, callId, callType } = data;
-            const callerSockets = userSockets.get(callerId);
+            if (!socket.isApproved || !data) return;
+            const { callerId, callId, callType } = data;
+            const callerSockets = userSockets.get(String(callerId));
             if (callerSockets) {
                 callerSockets.forEach(socketId => {
-                    io.to(socketId).emit("call-accepted", { receiverId, callId, callType: callType || 'voice' });
+                    io.to(socketId).emit("call-accepted", { receiverId: authUserId, callId, callType: callType || 'voice' });
                 });
             }
         });
 
         socket.on("reject-call", (data) => {
-            const { callerId, receiverId, callId, reason } = data;
-            const callerSockets = userSockets.get(callerId);
+            if (!socket.isApproved || !data) return;
+            const { callerId, callId, reason } = data;
+            const callerSockets = userSockets.get(String(callerId));
             if (callerSockets) {
                 callerSockets.forEach(socketId => {
-                    io.to(socketId).emit("call-rejected", { receiverId, callId, reason: reason || "declined" });
+                    io.to(socketId).emit("call-rejected", { receiverId: authUserId, callId, reason: reason || "declined" });
                 });
             }
         });
 
         socket.on("end-call", (data) => {
+            if (!socket.isApproved || !data) return;
             const { targetId, callId } = data;
-            const targetSockets = userSockets.get(targetId);
+            const targetSockets = userSockets.get(String(targetId));
             if (targetSockets) {
                 targetSockets.forEach(socketId => {
                     io.to(socketId).emit("call-ended", { callId });
@@ -596,8 +659,9 @@ export const socketHandler = (io) => {
         });
 
         socket.on("webrtc-offer", (data) => {
+            if (!socket.isApproved || !data) return;
             const { targetId, offer, callId } = data;
-            const targetSockets = userSockets.get(targetId);
+            const targetSockets = userSockets.get(String(targetId));
             if (targetSockets) {
                 targetSockets.forEach(socketId => {
                     io.to(socketId).emit("webrtc-offer", { offer, callId });
@@ -606,8 +670,9 @@ export const socketHandler = (io) => {
         });
 
         socket.on("webrtc-answer", (data) => {
+            if (!socket.isApproved || !data) return;
             const { targetId, answer, callId } = data;
-            const targetSockets = userSockets.get(targetId);
+            const targetSockets = userSockets.get(String(targetId));
             if (targetSockets) {
                 targetSockets.forEach(socketId => {
                     io.to(socketId).emit("webrtc-answer", { answer, callId });
@@ -616,8 +681,9 @@ export const socketHandler = (io) => {
         });
 
         socket.on("webrtc-ice-candidate", (data) => {
+            if (!socket.isApproved || !data) return;
             const { targetId, candidate, callId } = data;
-            const targetSockets = userSockets.get(targetId);
+            const targetSockets = userSockets.get(String(targetId));
             if (targetSockets) {
                 targetSockets.forEach(socketId => {
                     io.to(socketId).emit("webrtc-ice-candidate", { candidate, callId });
@@ -628,18 +694,19 @@ export const socketHandler = (io) => {
         // Save a call record to DB and broadcast to both users
         socket.on("call-save-record", async (data) => {
             try {
+                if (!socket.isApproved || !data) return;
                 const { callId, callerId, receiverId, projectId, status, duration } = data;
-                // Validate authenticated user is one of the participants
-                const socketUserId = connectedUsers.get(socket.id);
-                if (!socketUserId) return;
                 const callerIdStr = callerId?.toString();
                 const receiverIdStr = receiverId?.toString();
-                if (socketUserId !== callerIdStr && socketUserId !== receiverIdStr) return;
+                if (authUserId !== callerIdStr && authUserId !== receiverIdStr) return;
 
-                // Idempotency: check if a CALL_RECORD for this callId already exists
+                if (projectId) {
+                    const allowed = await isProjectMember(projectId, authUserId);
+                    if (!allowed) return;
+                }
+
                 const existing = await Message.findOne({ 'callMeta.callId': callId, messageType: 'CALL_RECORD' });
                 if (existing) {
-                    // Still broadcast the existing record so late-joining socket gets it
                     const populated = await existing.populate('sender', 'name email');
                     const emitTo = [callerIdStr, receiverIdStr];
                     emitTo.forEach(uid => {
@@ -649,7 +716,6 @@ export const socketHandler = (io) => {
                     return;
                 }
 
-                // Determine content label
                 const statusLabels = {
                     completed: `Voice call · ${formatDuration(duration)}`,
                     declined: 'Voice call · Declined',
@@ -671,7 +737,6 @@ export const socketHandler = (io) => {
 
                 const populated = await callRecord.populate('sender', 'name email');
 
-                // Broadcast to both participants
                 const emitTo = [callerIdStr, receiverIdStr];
                 emitTo.forEach(uid => {
                     const sockets = userSockets.get(uid);
@@ -686,25 +751,36 @@ export const socketHandler = (io) => {
         // COUPLE FEATURES & SECRET CHAT SOCKETS
         // ==========================================
 
-        // 1. Self-Destruct Message Delete
-        socket.on("message:self_destruct", async ({ messageId, projectId }) => {
+        // 1. Self-Destruct Message Delete (Membership Verified)
+        socket.on("message:self_destruct", async ({ messageId }) => {
             try {
-                if (!messageId) return;
+                if (!socket.isApproved || !messageId || !mongoose.Types.ObjectId.isValid(String(messageId))) return;
+                const msg = await Message.findById(messageId).select('projectId expiresAt selfDestructDuration').lean();
+                if (!msg) return;
+                const allowed = await isProjectMember(msg.projectId, authUserId);
+                if (!allowed) return;
+
                 await Message.findByIdAndDelete(messageId);
-                io.to(projectId).emit("message_deleted", { messageId, projectId });
+                io.to(String(msg.projectId)).emit("message_deleted", { messageId, projectId: String(msg.projectId) });
             } catch (err) {
                 console.error("[Socket] self_destruct error:", err);
             }
         });
 
-        // 2. View-Once Opened (auto-dissolve and shred after 5s)
-        socket.on("message:view_once_opened", async ({ messageId, projectId }) => {
+        // 2. View-Once Opened (Membership Verified, auto-dissolve and shred after 5s)
+        socket.on("message:view_once_opened", async ({ messageId }) => {
             try {
-                if (!messageId) return;
+                if (!socket.isApproved || !messageId || !mongoose.Types.ObjectId.isValid(String(messageId))) return;
+                const msg = await Message.findById(messageId).select('projectId viewOnce').lean();
+                if (!msg) return;
+                const allowed = await isProjectMember(msg.projectId, authUserId);
+                if (!allowed) return;
+
+                const targetProjectId = String(msg.projectId);
                 setTimeout(async () => {
                     try {
                         await Message.findByIdAndDelete(messageId);
-                        io.to(projectId).emit("message_deleted", { messageId, projectId });
+                        io.to(targetProjectId).emit("message_deleted", { messageId, projectId: targetProjectId });
                     } catch (e) {
                         console.error("[Socket] view_once deletion error:", e);
                     }
@@ -714,48 +790,62 @@ export const socketHandler = (io) => {
             }
         });
 
-        // 3. Watch Together (Synchronized YouTube Video player)
+        // 3. Watch Together (Synchronized YouTube Video player, Membership Verified)
         socket.on("watch_together:action", async (payload) => {
+            if (!socket.isApproved) return;
             const { projectId } = payload || {};
-            if (projectId) {
-                socket.to(projectId).emit("watch_together:sync", payload);
+            if (!projectId) return;
+            const allowed = await isProjectMember(projectId, authUserId);
+            if (!allowed) return;
 
-                // Direct socket fallback to other project members
-                try {
-                    const project = await Project.findById(projectId).select('admin collaborators');
-                    if (project) {
-                        const allMembers = [project.admin, ...(project.collaborators || [])];
-                        allMembers.forEach(mem => {
-                            if (!mem) return;
-                            const mId = mem._id ? mem._id.toString() : mem.toString();
-                            if (mId !== socket.userId) {
-                                const targetSockets = userSockets.get(mId);
-                                if (targetSockets) {
-                                    targetSockets.forEach(sId => {
-                                        io.to(sId).emit("watch_together:sync", payload);
-                                    });
-                                }
+            socket.to(String(projectId)).emit("watch_together:sync", payload);
+
+            try {
+                const project = await Project.findById(projectId).select('admin collaborators').lean();
+                if (project) {
+                    const allMembers = [project.admin, ...(project.collaborators || [])];
+                    allMembers.forEach(mem => {
+                        if (!mem) return;
+                        const mId = mem._id ? mem._id.toString() : mem.toString();
+                        if (mId !== authUserId) {
+                            const targetSockets = userSockets.get(mId);
+                            if (targetSockets) {
+                                targetSockets.forEach(sId => {
+                                    io.to(sId).emit("watch_together:sync", payload);
+                                });
                             }
-                        });
-                    }
-                } catch (e) {}
-            }
+                        }
+                    });
+                }
+            } catch (e) {}
         });
 
-        // 4. Live Virtual Touch / Heartbeat Sync ❤️
-        socket.on("virtual_touch:state", (payload) => {
+        // 4. Live Virtual Touch / Heartbeat Sync (Membership Verified)
+        socket.on("virtual_touch:state", async (payload) => {
+            if (!socket.isApproved) return;
             const { projectId } = payload || {};
-            if (projectId) {
-                socket.to(projectId).emit("virtual_touch:peer_state", payload);
+            if (!projectId) return;
+            const allowed = await isProjectMember(projectId, authUserId);
+            if (allowed) {
+                socket.to(String(projectId)).emit("virtual_touch:peer_state", payload);
             }
         });
 
-        // 5. One-Tap Remote Emergency Wipe 💥
+        // 5. One-Tap Remote Emergency Wipe (Membership Verified)
         socket.on("remote_wipe:execute", async ({ projectId }, callback) => {
             try {
-                if (!projectId) return;
+                if (!socket.isApproved || !projectId) {
+                    if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized' });
+                    return;
+                }
+                const allowed = await isProjectMember(projectId, authUserId);
+                if (!allowed) {
+                    if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized project access' });
+                    return;
+                }
+
                 await Message.deleteMany({ projectId });
-                io.to(projectId).emit("chat_cleared", { projectId });
+                io.to(String(projectId)).emit("chat_cleared", { projectId });
                 if (typeof callback === 'function') callback({ success: true });
             } catch (err) {
                 console.error("[Socket] remote_wipe error:", err);
@@ -774,9 +864,7 @@ export const socketHandler = (io) => {
                     socketsForUser.delete(socket.id);
                     if (socketsForUser.size === 0) {
                         userSockets.delete(userId);
-                        // Broadcast offline
                         socket.broadcast.emit("user_status", { userId, status: "offline", lastSeen: new Date() });
-                        // Update DB
                         User.findByIdAndUpdate(userId, { lastSeen: new Date() }).exec();
                     }
                 }

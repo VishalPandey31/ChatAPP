@@ -1,8 +1,15 @@
 import User from '../models/User.js';
+import Project from '../models/Project.js';
+import Chat from '../models/Chat.js';
+import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 
 const generateToken = (userId, res) => {
+    if (!process.env.JWT_SECRET) {
+        throw new Error('JWT_SECRET is not configured');
+    }
+
     const token = jwt.sign({ userId }, process.env.JWT_SECRET, {
         expiresIn: '24h'
     });
@@ -22,21 +29,26 @@ export const registerAdmin = async (req, res) => {
     try {
         const { secretCode, email, password, confirmPassword, securityQuestionAnswer } = req.body;
 
+        if (typeof secretCode !== 'string' || typeof email !== 'string' || typeof password !== 'string' || typeof confirmPassword !== 'string') {
+            return res.status(400).json({ message: 'Registration failed. Invalid credentials or configuration.' });
+        }
+
         if (secretCode !== process.env.ADMIN_SECRET_CODE) {
             return res.status(400).json({ message: 'Registration failed. Invalid credentials or configuration.' });
         }
 
-        if (password !== confirmPassword) {
+        if (password !== confirmPassword || password.length < 6) {
             return res.status(400).json({ message: 'Registration failed. Invalid credentials or configuration.' });
         }
 
         // Case-insensitive, whitespace-trimmed check
-        const formattedAnswer = securityQuestionAnswer?.trim().toLowerCase();
+        const formattedAnswer = typeof securityQuestionAnswer === 'string' ? securityQuestionAnswer.trim().toLowerCase() : '';
         if (formattedAnswer !== 'freefire') {
             return res.status(400).json({ message: 'Registration failed. Invalid credentials or configuration.' });
         }
 
-        const userExists = await User.findOne({ email });
+        const cleanEmail = email.trim();
+        const userExists = await User.findOne({ email: cleanEmail });
         if (userExists) {
             return res.status(400).json({ message: 'Registration failed. Invalid credentials or configuration.' });
         }
@@ -45,7 +57,7 @@ export const registerAdmin = async (req, res) => {
         const hashedPassword = await bcrypt.hash(password, salt);
 
         const user = await User.create({
-            email,
+            email: cleanEmail,
             password: hashedPassword,
             role: 'ADMIN',
             approvalStatus: 'APPROVED', // Admins are auto-approved
@@ -73,9 +85,12 @@ export const registerAdmin = async (req, res) => {
 export const loginAdmin = async (req, res) => {
     try {
         const { email, password } = req.body;
+        if (typeof email !== 'string' || typeof password !== 'string') {
+            return res.status(400).json({ message: 'Invalid email or password format' });
+        }
 
-        const user = await User.findOne({ email, role: 'ADMIN' }).select('+password');
-        if (!user || user.accountStatus === 'REMOVED') {
+        const user = await User.findOne({ email: email.trim(), role: 'ADMIN' }).select('+password');
+        if (!user || user.accountStatus !== 'ACTIVE') {
             return res.status(401).json({ message: 'Invalid credentials or account revoked.' });
         }
 
@@ -103,13 +118,16 @@ export const loginAdmin = async (req, res) => {
 export const loginUser = async (req, res) => {
     try {
         const { email, password } = req.body;
+        if (typeof email !== 'string' || typeof password !== 'string') {
+            return res.status(400).json({ message: 'Invalid email or password format' });
+        }
 
-        const user = await User.findOne({ email, role: 'USER' }).select('+password');
+        const user = await User.findOne({ email: email.trim(), role: 'USER' }).select('+password');
         if (!user) {
             return res.status(401).json({ message: 'Invalid email or password' });
         }
 
-        if (user.accountStatus === 'REMOVED') {
+        if (user.accountStatus !== 'ACTIVE') {
             return res.status(403).json({ message: 'Your account has been removed by the administrator. Please contact the administrator.' });
         }
 
@@ -118,12 +136,7 @@ export const loginUser = async (req, res) => {
             return res.status(401).json({ message: 'Invalid email or password' });
         }
 
-        // Regardless of pending/approved, we generate a token so the frontend knows who is logged in.
-        // Access to actual chat API is protected by `requireApprovedUser` middleware.
         const token = generateToken(user._id, res);
-
-        // If still pending, we will tell the frontend so it shows the waiting screen.
-        // Note: The specific real-time logic for notifying admin will be in the route/service when this is called.
 
         res.json({
             _id: user._id,
@@ -153,7 +166,7 @@ export const logout = (req, res) => {
 // @desc Get current user details
 export const getMe = async (req, res) => {
     try {
-        const user = await User.findById(req.user._id).select('-password');
+        const user = await User.findById(req.user._id).select('-password -encryptedKeyRing -encryptedKeyRingIv');
         res.status(200).json(user);
     } catch (error) {
         console.error(error);
@@ -170,7 +183,7 @@ export const uploadPublicKey = async (req, res) => {
             return res.status(400).json({ message: 'Invalid public key format.' });
         }
 
-        const effectiveKeyId = keyId || 'legacy';
+        const effectiveKeyId = (typeof keyId === 'string' && keyId.trim()) ? keyId.trim().slice(0, 128) : 'legacy';
         const user = await User.findById(req.user._id);
         if (!user) return res.status(404).json({ message: 'User not found.' });
 
@@ -181,9 +194,13 @@ export const uploadPublicKey = async (req, res) => {
         let existingKeys = (user.publicKeys || []).filter(k => k && k.keyId !== effectiveKeyId);
         existingKeys.push({ keyId: effectiveKeyId, publicKey, createdAt: new Date() });
 
-        // Keep at most 20 recent unique keys
-        if (existingKeys.length > 20) {
-            existingKeys = existingKeys.slice(-20);
+        // Keep legacy key + at most 30 recent unique keys
+        if (existingKeys.length > 30) {
+            const legacyEntry = existingKeys.find(k => k.keyId === 'legacy');
+            existingKeys = existingKeys.slice(-30);
+            if (legacyEntry && !existingKeys.some(k => k.keyId === 'legacy')) {
+                existingKeys.unshift(legacyEntry);
+            }
         }
 
         user.publicKeys = existingKeys;
@@ -196,11 +213,31 @@ export const uploadPublicKey = async (req, res) => {
     }
 };
 
-// @desc Fetch another user's E2EE Public Key by userId
+// @desc Fetch another user's E2EE Public Key by userId (shared chat/project members only)
 export const getPublicKey = async (req, res) => {
     try {
         const { userId } = req.params;
-        const user = await User.findById(userId).select('publicKey publicKeys name');
+        if (!mongoose.Types.ObjectId.isValid(userId)) {
+            return res.status(400).json({ message: 'Invalid user ID.' });
+        }
+
+        const requesterId = req.user._id.toString();
+        if (requesterId !== userId && req.user.role !== 'ADMIN') {
+            const [sharedProject, sharedChat] = await Promise.all([
+                Project.exists({
+                    $and: [
+                        { $or: [{ admin: req.user._id }, { collaborators: req.user._id }] },
+                        { $or: [{ admin: userId }, { collaborators: userId }] }
+                    ]
+                }),
+                Chat.exists({ participants: { $all: [req.user._id, userId] } })
+            ]);
+            if (!sharedProject && !sharedChat) {
+                return res.status(403).json({ message: 'Unauthorized key lookup.' });
+            }
+        }
+
+        const user = await User.findById(userId).select('publicKey publicKeys name').lean();
         if (!user) return res.status(404).json({ message: 'User not found.' });
 
         // Deduplicate publicKeys array by keyId so client receives clean unique keys
@@ -313,7 +350,7 @@ export const toggleAntiSnatch = async (req, res) => {
 export const unlockWithPassword = async (req, res) => {
     try {
         const { password } = req.body;
-        if (!password) {
+        if (typeof password !== 'string' || !password) {
             return res.status(400).json({ message: 'Password is required to unlock.' });
         }
         const user = await User.findById(req.user._id).select('+password');
@@ -328,4 +365,3 @@ export const unlockWithPassword = async (req, res) => {
         res.status(500).json({ message: 'Server error verifying password.' });
     }
 };
-

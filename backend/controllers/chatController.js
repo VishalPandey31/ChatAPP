@@ -21,6 +21,9 @@ export const getUserChats = async (req, res) => {
 export const getMessages = async (req, res) => {
     try {
         const { userId } = req.params; // The other user's ID
+        if (!mongoose.Types.ObjectId.isValid(userId)) {
+            return res.status(400).json({ message: 'Invalid user ID' });
+        }
         const currentUserId = req.user._id;
 
         const messages = await Message.find({
@@ -40,6 +43,9 @@ export const getMessages = async (req, res) => {
 export const getProjectMessages = async (req, res) => {
     try {
         const { projectId } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(projectId)) {
+            return res.status(400).json({ message: 'Invalid project ID' });
+        }
         const limit = Math.min(parseInt(req.query.limit) || 40, 100);
         const { before, beforeId, after, afterId } = req.query;
 
@@ -92,6 +98,9 @@ export const getProjectMessages = async (req, res) => {
 export const clearProjectChat = async (req, res) => {
     try {
         const { projectId } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(projectId)) {
+            return res.status(400).json({ message: 'Invalid project ID' });
+        }
 
         // Strict Authorization: Only project admin can wipe history
         const project = await Project.findById(projectId);
@@ -111,6 +120,9 @@ export const clearProjectChat = async (req, res) => {
 export const recoverRecentMessages = async (req, res) => {
     try {
         const { projectId } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(projectId)) {
+            return res.status(400).json({ message: 'Invalid project ID' });
+        }
         const validLimits = [50, 100, 250, 500];
         let limit = parseInt(req.query.limit);
         if (!validLimits.includes(limit)) limit = 100;
@@ -144,8 +156,8 @@ export const recoverRecentMessages = async (req, res) => {
 export const askAI = async (req, res) => {
     try {
         const { prompt } = req.body;
-        if (!prompt) {
-            return res.status(400).json({ message: 'Prompt is required' });
+        if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 4000) {
+            return res.status(400).json({ message: 'Valid prompt (max 4000 chars) is required' });
         }
 
         const apiKey = process.env.GEMINI_API_KEY;

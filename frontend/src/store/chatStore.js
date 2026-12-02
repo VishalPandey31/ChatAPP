@@ -87,6 +87,12 @@ async function getRecipientKeysData(recipientId, forceRefresh = false) {
             if (res.ok) {
                 const data = await res.json();
                 recipientKeysMemoryCache.set(recipientId, { data, timestamp: Date.now() });
+                if (forceRefresh) {
+                    candidateSecretsCache.delete(recipientId);
+                    for (const k of failedKeyPairCache) {
+                        if (k.startsWith(`${recipientId}_`)) failedKeyPairCache.delete(k);
+                    }
+                }
                 try {
                     localStorage.setItem(`e2ee_peer_keys_${recipientId}`, JSON.stringify(data));
                 } catch (storageErr) {}
@@ -212,7 +218,7 @@ async function getSharedSecret(recipientId, myRequiredKeyId = null, theirRequire
             }
 
             // 2. Fetch recipient Public Key Ring (deduplicated & cached)
-            const data = await getRecipientKeysData(recipientId);
+            let data = await getRecipientKeysData(recipientId);
             if (!data) return null;
 
             let theirPublicKeyJwk = null;
@@ -229,8 +235,16 @@ async function getSharedSecret(recipientId, myRequiredKeyId = null, theirRequire
                     theirPublicKeyJwk = latest.publicKey;
                     resolvedTheirKeyId = latest.keyId;
                 }
-            } else if (theirRequiredKeyId && theirRequiredKeyId !== 'LATEST' && data.publicKeys) {
-                const found = data.publicKeys.find(k => k.keyId === theirRequiredKeyId);
+            } else if (theirRequiredKeyId && theirRequiredKeyId !== 'LATEST') {
+                let found = data.publicKeys?.find(k => k.keyId === theirRequiredKeyId);
+                if (!found) {
+                    // Peer may have rotated/added a new keyId since last cache — force refresh once
+                    const freshData = await getRecipientKeysData(recipientId, true);
+                    if (freshData) {
+                        data = freshData;
+                        found = data.publicKeys?.find(k => k.keyId === theirRequiredKeyId);
+                    }
+                }
                 if (found) {
                     theirPublicKeyJwk = found.publicKey;
                     resolvedTheirKeyId = found.keyId;

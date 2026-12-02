@@ -18,6 +18,7 @@ import { socketHandler } from './socket/index.js';
 dotenv.config();
 
 const app = express();
+app.set('trust proxy', 1); // Respect Render reverse proxy for accurate per-IP rate limiting
 const server = http.createServer(app);
 
 // --------------------------------------------------
@@ -30,18 +31,20 @@ app.use(helmet({
   crossOriginOpenerPolicy: false // Allows popup/auth flows
 }));
 
+const allowedOrigins = [
+  process.env.FRONTEND_URL,
+  "http://localhost:5173",
+  "http://localhost:5174",
+  "http://localhost:5175",
+  "https://menifestation.surge.sh",
+  "http://menifestation.surge.sh"
+].filter(Boolean);
+
 // --------------------------------------------------
 // CORS — Strict origin list
 // --------------------------------------------------
 app.use(cors({
-  origin: [
-    process.env.FRONTEND_URL,
-    "http://localhost:5173",
-    "http://localhost:5174",
-    "http://localhost:5175",
-    "https://menifestation.surge.sh",
-    "http://menifestation.surge.sh"
-  ],
+  origin: allowedOrigins,
   credentials: true,
 }));
 
@@ -72,6 +75,7 @@ app.use(globalLimiter);
 app.use('/api/auth/admin/login', authLimiter);
 app.use('/api/auth/user/login', authLimiter);
 app.use('/api/auth/admin/register', authLimiter);
+app.use('/api/auth/face/unlock-password', authLimiter);
 
 app.use('/api/auth', authRoutes);
 app.use('/api/admin', adminRoutes);
@@ -82,14 +86,7 @@ app.use('/api/notifications', notificationRoutes);
 const io = new Server(server, {
   maxHttpBufferSize: 5e7, // 50 MB for media (images and encrypted videos)
   cors: {
-    origin: [
-      process.env.FRONTEND_URL,
-      "http://localhost:5173",
-      "http://localhost:5174",
-      "http://localhost:5175",
-      "https://menifestation.surge.sh",
-      "http://menifestation.surge.sh"
-    ],
+    origin: allowedOrigins,
     credentials: true,
   }
 });

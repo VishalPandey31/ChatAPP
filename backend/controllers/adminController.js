@@ -1,16 +1,22 @@
 import User from '../models/User.js';
 import bcrypt from 'bcryptjs';
+import mongoose from 'mongoose';
 
 // @desc Create a new user (Admin only)
 export const createUser = async (req, res) => {
     try {
         const { email, password, confirmPassword, name, profilePicture, about } = req.body;
 
-        if (password !== confirmPassword) {
+        if (typeof email !== 'string' || typeof password !== 'string' || typeof confirmPassword !== 'string') {
+            return res.status(400).json({ message: 'Invalid user input' });
+        }
+
+        if (password !== confirmPassword || password.length < 4) {
             return res.status(400).json({ message: 'Passwords do not match' });
         }
 
-        const userExists = await User.findOne({ email });
+        const cleanEmail = email.trim();
+        const userExists = await User.findOne({ email: cleanEmail });
         if (userExists) {
             return res.status(400).json({ message: 'User already exists' });
         }
@@ -19,11 +25,11 @@ export const createUser = async (req, res) => {
         const hashedPassword = await bcrypt.hash(password, salt);
 
         const user = await User.create({
-            email,
+            email: cleanEmail,
             password: hashedPassword,
-            name: name || '',
-            profilePicture: profilePicture || '',
-            about: about || '',
+            name: typeof name === 'string' ? name.trim() : '',
+            profilePicture: typeof profilePicture === 'string' ? profilePicture : '',
+            about: typeof about === 'string' ? about : '',
             role: 'USER',
             approvalStatus: 'PENDING',
             accountStatus: 'ACTIVE'
@@ -56,7 +62,8 @@ export const getUsers = async (req, res) => {
 // @desc Approve a user
 export const approveUser = async (req, res) => {
     try {
-        const user = await User.findById(req.params.id);
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ message: 'Invalid user ID' });
+        const user = await User.findById(req.params.id).select('-password');
         if (!user) {
             return res.status(404).json({ message: 'User not found' });
         }
@@ -74,7 +81,8 @@ export const approveUser = async (req, res) => {
 // @desc Reject a user
 export const rejectUser = async (req, res) => {
     try {
-        const user = await User.findById(req.params.id);
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ message: 'Invalid user ID' });
+        const user = await User.findById(req.params.id).select('-password');
         if (!user) {
             return res.status(404).json({ message: 'User not found' });
         }
@@ -95,7 +103,8 @@ export const rejectUser = async (req, res) => {
 // @desc Remove a user
 export const removeUser = async (req, res) => {
     try {
-        const user = await User.findById(req.params.id);
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ message: 'Invalid user ID' });
+        const user = await User.findById(req.params.id).select('-password');
         if (!user) {
             return res.status(404).json({ message: 'User not found' });
         }
@@ -113,7 +122,8 @@ export const removeUser = async (req, res) => {
 // @desc Restore a user
 export const restoreUser = async (req, res) => {
     try {
-        const user = await User.findById(req.params.id);
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ message: 'Invalid user ID' });
+        const user = await User.findById(req.params.id).select('-password');
         if (!user) {
             return res.status(404).json({ message: 'User not found' });
         }

@@ -117,14 +117,6 @@ export const useAuthStore = create((set, get) => ({
             if (!res.ok) throw new Error(data.message || 'Incorrect password');
             set({ isSecurityLocked: false, lockReason: null });
 
-            try {
-                sessionStorage.setItem('e2ee_session_pw', password);
-                if (get().user?.email) {
-                    sessionStorage.setItem('e2ee_session_email', get().user.email.toLowerCase().trim());
-                }
-                get().restoreKeyRingWithPassword(password).catch(() => {});
-            } catch (e) {}
-
             return true;
         } catch (e) {
             console.error('[FaceBio] Password unlock failed:', e);
@@ -289,15 +281,6 @@ export const useAuthStore = create((set, get) => ({
                 setAuthToken(data.token);
             }
 
-            // Expose session credentials for zero-knowledge E2EE backup derivation
-            const cleanEmail = (data.email || credentials.email || '').toLowerCase().trim();
-            window.__tempLoginPassword = credentials.password;
-            window.__tempLoginEmail = cleanEmail;
-            try {
-                sessionStorage.setItem('e2ee_session_pw', credentials.password);
-                sessionStorage.setItem('e2ee_session_email', cleanEmail);
-            } catch (e) {}
-
             set({ user: data });
             get().connectSocket();
             get().fetchFaceProfile();
@@ -338,14 +321,6 @@ export const useAuthStore = create((set, get) => ({
             if (data.token) {
                 setAuthToken(data.token);
             }
-
-            const cleanEmail = (data.email || credentials.email || '').toLowerCase().trim();
-            window.__tempLoginPassword = credentials.password;
-            window.__tempLoginEmail = cleanEmail;
-            try {
-                sessionStorage.setItem('e2ee_session_pw', credentials.password);
-                sessionStorage.setItem('e2ee_session_email', cleanEmail);
-            } catch (e) {}
 
             set({ user: data });
             get().connectSocket();

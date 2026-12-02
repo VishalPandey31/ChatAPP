@@ -4,11 +4,11 @@ import { authenticateUser, requireApprovedUser } from '../middleware/auth.js';
 
 const router = express.Router();
 
-router.use(authenticateUser);
+router.use(authenticateUser, requireApprovedUser);
 
-router.post('/', requireApprovedUser, createProject);
+router.post('/', createProject);
 router.get('/', getProjects);
-router.delete('/:id', requireApprovedUser, deleteProject);
-router.put('/:id/screenshot-protection', requireApprovedUser, toggleScreenshotProtection);
+router.delete('/:id', deleteProject);
+router.put('/:id/screenshot-protection', toggleScreenshotProtection);
 
 export default router;
