@@ -3,7 +3,6 @@ import Message from '../models/Message.js';
 import Chat from '../models/Chat.js';
 import Project from '../models/Project.js';
 import mongoose from 'mongoose';
-import cookie from 'cookie';
 import webpush from 'web-push';
 import jwt from 'jsonwebtoken';
 import dotenv from 'dotenv';
@@ -63,10 +62,16 @@ export const socketHandler = (io) => {
             }
 
             let token = socket.handshake.auth?.token || socket.handshake.headers?.authorization?.split(' ')[1];
-            if (!token && socket.handshake.headers?.cookie) {
+            if (!token && typeof socket.handshake.headers?.cookie === 'string') {
                 try {
-                    const parsedCookies = cookie.parse(socket.handshake.headers.cookie);
-                    token = parsedCookies.token;
+                    for (const part of socket.handshake.headers.cookie.split(';')) {
+                        const eqIdx = part.indexOf('=');
+                        if (eqIdx === -1) continue;
+                        if (part.slice(0, eqIdx).trim() === 'token') {
+                            token = decodeURIComponent(part.slice(eqIdx + 1).trim());
+                            break;
+                        }
+                    }
                 } catch (e) {}
             }
 
