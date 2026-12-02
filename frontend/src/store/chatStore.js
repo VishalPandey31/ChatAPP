@@ -25,6 +25,7 @@ const importedPrivKeyCache = new Map();
 const importedPubKeyCache = new Map();
 const candidateSecretsCache = new Map();
 const candidateSecretsPromiseCache = new Map();
+const failedKeyPairCache = new Set();
 let redecryptInFlightPromise = null;
 
 async function getCachedPrivateKey(cacheKey, jwkStr) {
@@ -52,6 +53,9 @@ export const clearUserEncryptionCache = (userId) => {
         recipientKeysPromiseCache.delete(userId);
         candidateSecretsCache.delete(userId);
         candidateSecretsPromiseCache.delete(userId);
+        for (const key of failedKeyPairCache) {
+            if (key.startsWith(`${userId}_`)) failedKeyPairCache.delete(key);
+        }
     } else {
         sharedSecretCache.clear();
         sharedSecretPromiseCache.clear();
@@ -61,6 +65,7 @@ export const clearUserEncryptionCache = (userId) => {
         importedPubKeyCache.clear();
         candidateSecretsCache.clear();
         candidateSecretsPromiseCache.clear();
+        failedKeyPairCache.clear();
     }
 };
 
@@ -360,9 +365,18 @@ async function decryptSingleMessage(msg, activeRecipientId) {
         const secretObj = await getSharedSecret(recipientId, myRequiredKeyId, theirRequiredKeyId);
         const sharedKey = secretObj ? secretObj.sharedKey : null;
 
-        // Decrypt helper with self-healing fallback trials
+        // Decrypt helper with self-healing fallback trials + instant negative cache for old missing keys
+        const exactPairKey = (myRequiredKeyId && theirRequiredKeyId)
+            ? `${recipientId}_${myRequiredKeyId}_${theirRequiredKeyId}`
+            : null;
+
         const tryDecryptCipher = async (ciphertext, iv) => {
             if (!ciphertext) return null;
+
+            // Fast skip if this exact (recipientId, myKeyId, theirKeyId) pair was already exhaustively verified as unrecoverable
+            if (exactPairKey && failedKeyPairCache.has(exactPairKey)) {
+                return null;
+            }
 
             // 1. Primary: Try with matching derived sharedKey
             if (sharedKey) {
@@ -473,9 +487,7 @@ async function decryptSingleMessage(msg, activeRecipientId) {
                                         }
                                     }
                                 }
-                                if (derivedList.length > 0) {
-                                    candidateSecretsCache.set(recipientId, derivedList);
-                                }
+                                candidateSecretsCache.set(recipientId, derivedList);
                                 return derivedList;
                             } finally {
                                 candidateSecretsPromiseCache.delete(recipientId);
@@ -506,6 +518,9 @@ async function decryptSingleMessage(msg, activeRecipientId) {
                 console.warn('[E2EE] Exhaustive recovery attempt warning:', exErr);
             }
 
+            if (exactPairKey) {
+                failedKeyPairCache.add(exactPairKey);
+            }
             return null;
         };
 
@@ -888,8 +903,8 @@ export const useChatStore = create(
                 set({ isMoreMessagesLoading: true });
                 try {
                     const url = isObjectId
-                        ? `/api/chats/project/${projectId}?before=${encodeURIComponent(oldestMessageDate)}&beforeId=${encodeURIComponent(String(rawOldestId))}`
-                        : `/api/chats/project/${projectId}?before=${encodeURIComponent(oldestMessageDate)}`;
+                        ? `/api/chats/project/${projectId}?limit=40&before=${encodeURIComponent(oldestMessageDate)}&beforeId=${encodeURIComponent(String(rawOldestId))}`
+                        : `/api/chats/project/${projectId}?limit=40&before=${encodeURIComponent(oldestMessageDate)}`;
                     const res = await apiFetch(url);
                     if (!res.ok) {
                         set({ isMoreMessagesLoading: false });
@@ -955,7 +970,7 @@ export const useChatStore = create(
                         };
                     });
 
-                    return { loadedCount: data.length, hasMore: data.length >= 30 };
+                    return { loadedCount: data.length, hasMore: data.length >= 40 };
                 } catch (err) {
                     console.error("[Pagination]", err);
                     set({ isMoreMessagesLoading: false });

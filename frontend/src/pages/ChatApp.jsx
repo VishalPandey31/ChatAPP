@@ -1898,7 +1898,7 @@ const ChatApp = () => {
 
                 updateStickyDate();
 
-                if (scrollTop < 50 && hasMoreHistoryRef.current) {
+                if (scrollTop < 600 && hasMoreHistoryRef.current) {
                     const store = useChatStore.getState();
                     if (!store.isMessagesLoading && !store.isMoreMessagesLoading) {
                         const previousScrollHeight = scrollHeight;

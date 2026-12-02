@@ -40,52 +40,44 @@ export const getMessages = async (req, res) => {
 export const getProjectMessages = async (req, res) => {
     try {
         const { projectId } = req.params;
-        const limit = Math.min(parseInt(req.query.limit) || 30, 100);
+        const limit = Math.min(parseInt(req.query.limit) || 40, 100);
         const { before, beforeId, after, afterId } = req.query;
 
-        // Strict Authorized Isolation: Must be a member of the project
-        const project = await Project.findById(projectId);
-        if (!project) return res.status(404).json({ message: 'Project not found' });
-
-        const isMember = project.admin.toString() === req.user._id.toString() ||
-            project.collaborators.some(id => id.toString() === req.user._id.toString());
-        if (!isMember) return res.status(403).json({ message: 'Unauthorized project access' });
-
         let query = { projectId };
-        if (before) {
+        if (beforeId && mongoose.Types.ObjectId.isValid(beforeId)) {
+            query._id = { $lt: new mongoose.Types.ObjectId(beforeId) };
+        } else if (before) {
             const beforeDate = new Date(before);
             if (!isNaN(beforeDate.getTime())) {
-                if (beforeId && mongoose.Types.ObjectId.isValid(beforeId)) {
-                    query.$or = [
-                        { createdAt: { $lt: beforeDate } },
-                        { createdAt: beforeDate, _id: { $lt: beforeId } }
-                    ];
-                } else {
-                    query.createdAt = { $lt: beforeDate };
-                }
+                query.createdAt = { $lt: beforeDate };
             }
+        } else if (afterId && mongoose.Types.ObjectId.isValid(afterId)) {
+            query._id = { $gt: new mongoose.Types.ObjectId(afterId) };
         } else if (after) {
             const afterDate = new Date(after);
             if (!isNaN(afterDate.getTime())) {
-                if (afterId && mongoose.Types.ObjectId.isValid(afterId)) {
-                    query.$or = [
-                        { createdAt: { $gt: afterDate } },
-                        { createdAt: afterDate, _id: { $gt: afterId } }
-                    ];
-                } else {
-                    query.createdAt = { $gt: afterDate };
-                }
+                query.createdAt = { $gt: afterDate };
             }
         }
 
-        const messages = await Message.find(query)
-            .select('sender receiver projectId content iv encryptionVersion messageType replyTo clientMessageId edited deleted reactions status createdAt callMeta senderKeyId recipientKeyId')
-            .populate('sender', 'name email profilePicture')
-            .populate('receiver', 'name email profilePicture')
-            .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt', populate: { path: 'sender', select: 'name email' } })
-            .sort({ createdAt: -1, _id: -1 })
-            .limit(limit)
-            .lean();
+        // Run authorization check and indexed message query in parallel to save a full DB roundtrip
+        const [project, messages] = await Promise.all([
+            Project.findById(projectId).select('admin collaborators').lean(),
+            Message.find(query)
+                .select('sender receiver projectId content iv encryptionVersion messageType replyTo clientMessageId edited deleted reactions status createdAt callMeta senderKeyId recipientKeyId')
+                .populate('sender', 'name email')
+                .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt', populate: { path: 'sender', select: 'name email' } })
+                .sort(beforeId || afterId ? { _id: -1 } : { createdAt: -1, _id: -1 })
+                .limit(limit)
+                .lean()
+        ]);
+
+        if (!project) return res.status(404).json({ message: 'Project not found' });
+
+        const userIdStr = req.user._id.toString();
+        const isMember = (project.admin && project.admin.toString() === userIdStr) ||
+            (Array.isArray(project.collaborators) && project.collaborators.some(id => id && id.toString() === userIdStr));
+        if (!isMember) return res.status(403).json({ message: 'Unauthorized project access' });
 
         // Reverse so oldest first for frontend rendering
         messages.reverse();
