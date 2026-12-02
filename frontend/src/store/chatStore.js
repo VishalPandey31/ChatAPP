@@ -20,34 +20,93 @@ const sharedSecretCache = new Map();
 const sharedSecretPromiseCache = new Map();
 
 const recipientKeysMemoryCache = new Map();
+const recipientKeysPromiseCache = new Map();
+const importedPrivKeyCache = new Map();
+const importedPubKeyCache = new Map();
+const candidateSecretsCache = new Map();
+const candidateSecretsPromiseCache = new Map();
+let redecryptInFlightPromise = null;
+
+async function getCachedPrivateKey(cacheKey, jwkStr) {
+    if (!jwkStr) return null;
+    const key = cacheKey || jwkStr;
+    if (importedPrivKeyCache.has(key)) return importedPrivKeyCache.get(key);
+    const priv = await importPrivateKey(jwkStr);
+    importedPrivKeyCache.set(key, priv);
+    return priv;
+}
+
+async function getCachedPublicKey(jwkStr) {
+    if (!jwkStr) return null;
+    if (importedPubKeyCache.has(jwkStr)) return importedPubKeyCache.get(jwkStr);
+    const pub = await importPublicKey(jwkStr);
+    importedPubKeyCache.set(jwkStr, pub);
+    return pub;
+}
 
 export const clearUserEncryptionCache = (userId) => {
     if (userId) {
         sharedSecretCache.delete(userId);
         sharedSecretPromiseCache.delete(userId);
         recipientKeysMemoryCache.delete(userId);
+        recipientKeysPromiseCache.delete(userId);
+        candidateSecretsCache.delete(userId);
+        candidateSecretsPromiseCache.delete(userId);
     } else {
         sharedSecretCache.clear();
         sharedSecretPromiseCache.clear();
         recipientKeysMemoryCache.clear();
+        recipientKeysPromiseCache.clear();
+        importedPrivKeyCache.clear();
+        importedPubKeyCache.clear();
+        candidateSecretsCache.clear();
+        candidateSecretsPromiseCache.clear();
     }
 };
 
 async function getRecipientKeysData(recipientId, forceRefresh = false) {
     if (!recipientId) return null;
     const cached = recipientKeysMemoryCache.get(recipientId);
-    if (!forceRefresh && cached && (Date.now() - cached.timestamp < 45000)) {
+    if (!forceRefresh && cached && (Date.now() - cached.timestamp < 60000)) {
         return cached.data;
     }
-    try {
-        const res = await apiFetch(`/api/auth/keys/${recipientId}`, { timeout: 4000 });
-        if (!res.ok) return cached ? cached.data : null;
-        const data = await res.json();
-        recipientKeysMemoryCache.set(recipientId, { data, timestamp: Date.now() });
-        return data;
-    } catch (e) {
-        return cached ? cached.data : null;
+
+    // Deduplicate concurrent network requests so 30 messages never trigger 30 HTTP requests
+    if (!forceRefresh && recipientKeysPromiseCache.has(recipientId)) {
+        return recipientKeysPromiseCache.get(recipientId);
     }
+
+    const fetchPromise = (async () => {
+        try {
+            const res = await apiFetch(`/api/auth/keys/${recipientId}`, { timeout: 12000 });
+            if (res.ok) {
+                const data = await res.json();
+                recipientKeysMemoryCache.set(recipientId, { data, timestamp: Date.now() });
+                try {
+                    localStorage.setItem(`e2ee_peer_keys_${recipientId}`, JSON.stringify(data));
+                } catch (storageErr) {}
+                return data;
+            }
+        } catch (e) {
+            // Fall through to memory/localStorage cache
+        } finally {
+            recipientKeysPromiseCache.delete(recipientId);
+        }
+
+        if (cached?.data) return cached.data;
+        try {
+            const localRaw = localStorage.getItem(`e2ee_peer_keys_${recipientId}`);
+            if (localRaw) {
+                const localData = JSON.parse(localRaw);
+                recipientKeysMemoryCache.set(recipientId, { data: localData, timestamp: Date.now() - 50000 });
+                return localData;
+            }
+        } catch (e) {}
+        return null;
+    })();
+
+    recipientKeysPromiseCache.set(recipientId, fetchPromise);
+    return fetchPromise;
 }
 
 /**
@@ -122,12 +181,12 @@ async function getSharedSecret(recipientId, myRequiredKeyId = null, theirRequire
 
             if (myRequiredKeyId && myKeyRing?.keys?.[myRequiredKeyId]) {
                 const jwkObj = myKeyRing.keys[myRequiredKeyId];
-                myPrivateKey = await importPrivateKey(jwkObj.privateKeyJwk);
+                myPrivateKey = await getCachedPrivateKey(myRequiredKeyId, jwkObj.privateKeyJwk);
             } else if (myRequiredKeyId === 'legacy') {
                 const myId = authState.user?._id;
                 const legacyPriv = localStorage.getItem(`e2ee_private_key_${myId}`) || localStorage.getItem('e2ee_private_key_jwk');
                 if (legacyPriv) {
-                    try { myPrivateKey = await importPrivateKey(legacyPriv); } catch (e) {}
+                    try { myPrivateKey = await getCachedPrivateKey('legacy_raw', legacyPriv); } catch (e) {}
                 }
                 if (!myPrivateKey && authState.myPrivateKey) {
                     myPrivateKey = authState.myPrivateKey;
@@ -147,7 +206,7 @@ async function getSharedSecret(recipientId, myRequiredKeyId = null, theirRequire
                 return null;
             }
 
-            // 2. Fetch recipient Public Key Ring (cached in memory)
+            // 2. Fetch recipient Public Key Ring (deduplicated & cached)
             const data = await getRecipientKeysData(recipientId);
             if (!data) return null;
 
@@ -184,14 +243,14 @@ async function getSharedSecret(recipientId, myRequiredKeyId = null, theirRequire
 
             if (!theirPublicKeyJwk) return null;
 
-            const recipientPublicKey = await importPublicKey(theirPublicKeyJwk);
+            const recipientPublicKey = await getCachedPublicKey(theirPublicKeyJwk);
             const sharedKey = await deriveSharedSecret(myPrivateKey, recipientPublicKey);
 
             const resultObj = { sharedKey, theirKeyId: resolvedTheirKeyId };
             sharedSecretCache.set(cacheKey, resultObj);
             return resultObj;
                 })(),
-                new Promise(resolve => setTimeout(() => resolve(null), 5000))
+                new Promise(resolve => setTimeout(() => resolve(null), 10000))
             ]);
         } catch (err) {
             console.warn('[E2EE] Could not derive shared secret for', recipientId, err);
@@ -330,70 +389,116 @@ async function decryptSingleMessage(msg, activeRecipientId) {
                 }
             } catch (e) {}
 
-            // 4. Exhaustive Multi-Key Self-Healing:
-            // If primary key lookup failed (e.g. key rotated or device ring out of sync),
-            // iterate over ALL known private keys on this device paired against ALL known public keys of recipient.
+            // 4. Exhaustive Multi-Key Self-Healing (Deduplicated & Cached):
+            // Derive all candidate (myPriv, theirPub) shared keys ONCE per recipient and reuse across all messages.
             try {
-                const auth = useAuthStore.getState();
-                const currentUserId = auth.user?._id?.toString();
-                let activeRing = auth.myKeyRing;
-                if (!activeRing && currentUserId) {
-                    try {
-                        const raw = localStorage.getItem(`e2ee_keys_${currentUserId}`);
-                        if (raw) activeRing = JSON.parse(raw);
-                    } catch (e) {}
-                }
-
-                // Gather all candidate private keys on this device
-                const candPrivs = [];
-                if (auth.myPrivateKey) {
-                    candPrivs.push({ keyId: auth.myCurrentKeyId || 'active', privKey: auth.myPrivateKey });
-                }
-
-                for (const [mKeyId, mKeyObj] of Object.entries(activeRing?.keys || {})) {
-                    if (!mKeyObj?.privateKeyJwk) continue;
-                    try {
-                        const importedPriv = await importPrivateKey(mKeyObj.privateKeyJwk);
-                        candPrivs.push({ keyId: mKeyId, privKey: importedPriv });
-                    } catch (e) {}
-                }
-
-                if (currentUserId) {
-                    const legacyPrivStr = localStorage.getItem(`e2ee_private_key_${currentUserId}`) || localStorage.getItem('e2ee_private_key_jwk');
-                    if (legacyPrivStr) {
-                        try {
-                            const importedLeg = await importPrivateKey(legacyPrivStr);
-                            candPrivs.push({ keyId: 'legacy', privKey: importedLeg });
-                        } catch (e) {}
-                    }
-                }
-
-                // Fetch all recipient public keys from memory cache
-                const kData = await getRecipientKeysData(recipientId);
-                if (kData) {
-                    let candPubs = (kData.publicKeys || []).slice();
-                    if (kData.publicKey && !candPubs.some(k => k.publicKey === kData.publicKey)) {
-                        candPubs.push({ keyId: 'active', publicKey: kData.publicKey });
-                    }
-
-                    for (const { keyId: mKeyId, privKey: candPriv } of candPrivs) {
-                        for (const theirKeyObj of candPubs) {
-                            if (!theirKeyObj?.publicKey) continue;
+                let candidateList = candidateSecretsCache.get(recipientId);
+                if (!candidateList) {
+                    if (!candidateSecretsPromiseCache.has(recipientId)) {
+                        const buildCandidatesPromise = (async () => {
                             try {
-                                const candPub = await importPublicKey(theirKeyObj.publicKey);
-                                const testSecret = await deriveSharedSecret(candPriv, candPub);
-                                const decrypted = await decryptMessage(ciphertext, iv, testSecret);
-                                if (decrypted !== null && decrypted !== undefined) {
-                                    // Found a matching key combination! Cache it so future messages resolve instantly
-                                    const winCacheKey = `${recipientId}_${mKeyId}_${theirKeyObj.keyId}`;
-                                    sharedSecretCache.set(winCacheKey, { sharedKey: testSecret, theirKeyId: theirKeyObj.keyId });
-                                    const origKey = `${recipientId}_${myRequiredKeyId || 'leg'}_${theirRequiredKeyId || 'leg'}`;
-                                    sharedSecretCache.set(origKey, { sharedKey: testSecret, theirKeyId: theirKeyObj.keyId });
-                                    return decrypted;
+                                const auth = useAuthStore.getState();
+                                const currentUserId = auth.user?._id?.toString();
+                                let activeRing = auth.myKeyRing;
+                                if (!activeRing && currentUserId) {
+                                    try {
+                                        const raw = localStorage.getItem(`e2ee_keys_${currentUserId}`);
+                                        if (raw) activeRing = JSON.parse(raw);
+                                    } catch (e) {}
                                 }
-                            } catch (decErr) {
-                                // mismatch, proceed to next combination
+
+                                // Gather unique candidate private keys on this device
+                                const candPrivs = [];
+                                const seenPrivIds = new Set();
+                                if (auth.myPrivateKey) {
+                                    const activeId = auth.myCurrentKeyId || 'active';
+                                    seenPrivIds.add(activeId);
+                                    candPrivs.push({ keyId: activeId, privKey: auth.myPrivateKey });
+                                }
+
+                                for (const [mKeyId, mKeyObj] of Object.entries(activeRing?.keys || {})) {
+                                    if (!mKeyObj?.privateKeyJwk || seenPrivIds.has(mKeyId)) continue;
+                                    try {
+                                        const importedPriv = await getCachedPrivateKey(mKeyId, mKeyObj.privateKeyJwk);
+                                        if (importedPriv) {
+                                            seenPrivIds.add(mKeyId);
+                                            candPrivs.push({ keyId: mKeyId, privKey: importedPriv });
+                                        }
+                                    } catch (e) {}
+                                }
+
+                                if (currentUserId && !seenPrivIds.has('legacy_raw')) {
+                                    const legacyPrivStr = localStorage.getItem(`e2ee_private_key_${currentUserId}`) || localStorage.getItem('e2ee_private_key_jwk');
+                                    if (legacyPrivStr) {
+                                        try {
+                                            const importedLeg = await getCachedPrivateKey('legacy_raw', legacyPrivStr);
+                                            if (importedLeg) candPrivs.push({ keyId: 'legacy', privKey: importedLeg });
+                                        } catch (e) {}
+                                    }
+                                }
+
+                                const kData = await getRecipientKeysData(recipientId);
+                                const derivedList = [];
+                                if (kData) {
+                                    let candPubs = (kData.publicKeys || []).slice();
+                                    if (kData.publicKey && !candPubs.some(k => k.publicKey === kData.publicKey)) {
+                                        candPubs.push({ keyId: 'active', publicKey: kData.publicKey });
+                                    }
+
+                                    // Pre-import unique public keys in parallel
+                                    const importedPubEntries = await Promise.all(
+                                        candPubs.filter(k => k?.publicKey).map(async (theirKeyObj) => {
+                                            try {
+                                                const candPub = await getCachedPublicKey(theirKeyObj.publicKey);
+                                                return { theirKeyId: theirKeyObj.keyId, candPub };
+                                            } catch (e) {
+                                                return null;
+                                            }
+                                        })
+                                    );
+
+                                    for (const { keyId: mKeyId, privKey: candPriv } of candPrivs) {
+                                        for (const pubEntry of importedPubEntries) {
+                                            if (!pubEntry?.candPub) continue;
+                                            try {
+                                                const testSecret = await deriveSharedSecret(candPriv, pubEntry.candPub);
+                                                if (testSecret) {
+                                                    derivedList.push({
+                                                        mKeyId,
+                                                        theirKeyId: pubEntry.theirKeyId,
+                                                        sharedKey: testSecret
+                                                    });
+                                                }
+                                            } catch (e) {}
+                                        }
+                                    }
+                                }
+                                if (derivedList.length > 0) {
+                                    candidateSecretsCache.set(recipientId, derivedList);
+                                }
+                                return derivedList;
+                            } finally {
+                                candidateSecretsPromiseCache.delete(recipientId);
                             }
+                        })();
+                        candidateSecretsPromiseCache.set(recipientId, buildCandidatesPromise);
+                    }
+                    candidateList = await candidateSecretsPromiseCache.get(recipientId);
+                }
+
+                if (Array.isArray(candidateList)) {
+                    for (const item of candidateList) {
+                        try {
+                            const decrypted = await decryptMessage(ciphertext, iv, item.sharedKey);
+                            if (decrypted !== null && decrypted !== undefined) {
+                                const winCacheKey = `${recipientId}_${item.mKeyId}_${item.theirKeyId}`;
+                                sharedSecretCache.set(winCacheKey, { sharedKey: item.sharedKey, theirKeyId: item.theirKeyId });
+                                const origKey = `${recipientId}_${myRequiredKeyId || 'leg'}_${theirRequiredKeyId || 'leg'}`;
+                                sharedSecretCache.set(origKey, { sharedKey: item.sharedKey, theirKeyId: item.theirKeyId });
+                                return decrypted;
+                            }
+                        } catch (decErr) {
+                            // mismatch, continue
                         }
                     }
                 }
@@ -472,23 +577,67 @@ async function decryptSingleMessage(msg, activeRecipientId) {
  * Prioritizes the incoming Server response but cleanly garbage-collects
  * local optimistic pending messages once their real _id arrives.
  */
+function isEncryptedPlaceholder(m) {
+    if (!m) return false;
+    if (m.decryptionState === 'FAILED_ROTATED' || m.decryptionState === 'FAILED_CRYPTO') return true;
+    if (m.originalCiphertext) return true;
+    if (typeof m.content === 'string' && m.content.startsWith('🔒 Encrypted')) return true;
+    return false;
+}
+
 function mergeMessages(existingMsgs = [], incomingMsgs = []) {
     const map = new Map();
 
     // Load existing messages 
     existingMsgs.forEach(m => {
-        const key = m._id && !m._id.toString().startsWith('msg-') ? m._id.toString() : (m.clientMessageId || m._id.toString());
-        map.set(key, m);
+        if (!m) return;
+        const key = m._id && !m._id.toString().startsWith('msg-') ? m._id.toString() : (m.clientMessageId || m._id?.toString());
+        if (key) map.set(key, m);
     });
 
-    // Merge incoming messages exactly overlaying matching keys
+    // Merge incoming messages safely without downgrading already-decrypted Chrome messages
     incomingMsgs.forEach(m => {
-        const key = m._id && !m._id.toString().startsWith('msg-') ? m._id.toString() : (m.clientMessageId || m._id.toString());
+        if (!m) return;
+        const key = m._id && !m._id.toString().startsWith('msg-') ? m._id.toString() : (m.clientMessageId || m._id?.toString());
+        if (!key) return;
 
         // If the incoming message finally has a REAL database ID, purge any matching optimistic ghost key
         if (m.clientMessageId && m._id && !m._id.toString().startsWith('msg-')) {
             if (map.has(m.clientMessageId)) {
+                const ghost = map.get(m.clientMessageId);
+                if (ghost && !isEncryptedPlaceholder(ghost) && isEncryptedPlaceholder(m)) {
+                    m = {
+                        ...m,
+                        content: ghost.content,
+                        encryptionVersion: 0,
+                        iv: null,
+                        replyTo: ghost.replyTo || m.replyTo
+                    };
+                    delete m.originalCiphertext;
+                    delete m.decryptionState;
+                }
                 map.delete(m.clientMessageId);
+            }
+        }
+
+        const existing = map.get(key);
+        if (existing) {
+            const existingHasValidPlaintext = !isEncryptedPlaceholder(existing) && existing.content && existing.content !== '[Image attachment]';
+            const incomingFailed = isEncryptedPlaceholder(m);
+
+            if (existingHasValidPlaintext && incomingFailed) {
+                // Never overwrite decrypted Chrome data with an encrypted placeholder if a fetch/timeout failed
+                const preserved = {
+                    ...m,
+                    content: existing.content,
+                    encryptionVersion: 0,
+                    iv: null,
+                    replyTo: existing.replyTo || m.replyTo
+                };
+                delete preserved.originalCiphertext;
+                delete preserved.decryptionState;
+                map.set(key, preserved);
+                return;
             }
         }
 
@@ -557,25 +706,6 @@ export const useChatStore = create(
             getProjectMessages: async (projectId, force = false) => {
                 const cached = get().messagesCache[projectId];
 
-                // Self-healing: Detect permanently corrupted string in cache or un-decrypted messages
-                const isCorrupted = cached && cached.some(m => {
-                    if (!m) return false;
-                    if (m.decryptionState === 'FAILED_ROTATED' || m.decryptionState === 'FAILED_CRYPTO') return true;
-                    if (m.originalCiphertext) return true;
-                    if (typeof m.content === 'string') {
-                        return (
-                            m.content.startsWith('🔒 Encrypted') ||
-                            m.content.includes('key not yet available') ||
-                            m.content.includes('Message decryption failed') ||
-                            m.content.includes('Encrypted (Key Rotated)') ||
-                            m.content.includes('Encrypted (Key Missing)') ||
-                            m.content.includes('Encrypted (Missing Sender Key)') ||
-                            m.content.includes('Encryption Failed')
-                        );
-                    }
-                    return false;
-                });
-
                 // Scrub hanging SENDING states caused by page reloads dropping the pending queue.
                 const pendingQueue = get().pendingMessages || [];
                 if (cached) {
@@ -586,8 +716,8 @@ export const useChatStore = create(
                     });
                 }
 
-                if (cached && !force && !isCorrupted) {
-                    // Pre-resolve activeRecipientId if not already present in store
+                // Always display cached Chrome data immediately (never wipe decrypted messages!)
+                if (cached && cached.length > 0 && !force) {
                     if (!get().activeRecipientId) {
                         const myId = useAuthStore.getState().user?._id?.toString();
                         const otherMsg = cached.find(m => {
@@ -600,17 +730,20 @@ export const useChatStore = create(
                         }
                     }
                     set({ isMessagesLoading: false, currentProjectId: projectId, messages: cached });
-                    // Seamlessly fetch any missing messages in the background
+
+                    // Seamlessly sync any newer/missed messages and retry any undecrypted ones in background
                     get().syncMissedMessages(projectId);
+                    if (cached.some(m => isEncryptedPlaceholder(m))) {
+                        get().redecryptCurrentMessages();
+                    }
                     return;
                 }
 
-                // Show persisted cache instantly if available, skip loading spinner
-                const persistedCache = isCorrupted ? null : get().messagesCache[projectId];
+                // Show persisted cache if available even during forced refresh
                 set({
-                    isMessagesLoading: !persistedCache || persistedCache.length === 0,
+                    isMessagesLoading: !cached || cached.length === 0,
                     currentProjectId: projectId,
-                    messages: persistedCache || []
+                    messages: cached || []
                 });
                 try {
                     const res = await apiFetch(`/api/chats/project/${projectId}`);
@@ -656,6 +789,12 @@ export const useChatStore = create(
                         }
                     }
 
+                    // Pre-warm local private key & single peer key fetch ONCE before batch decryption
+                    await useAuthStore.getState()._initE2EEKeys();
+                    if (activeRecipientId) {
+                        await getRecipientKeysData(activeRecipientId);
+                    }
+
                     // PARALLEL BATCH DECRYPTION: Resolves all E2EE messages including deep nested replyTos before DOM insertion
                     const decryptedMessages = await Promise.all(
                         data.map(msg => decryptSingleMessage(msg, activeRecipientId))
@@ -665,7 +804,7 @@ export const useChatStore = create(
                     const currentMsgs = get().messagesCache[projectId] || (get().currentProjectId === projectId ? get().messages : []);
                     const pendingMsgs = currentMsgs.filter(m => m.status === 'SENDING' || m.status === 'FAILED');
 
-                    // RECONCILIATION: Safely merge to guarantee we NEVER destroy newly arrived Socket.io messages
+                    // RECONCILIATION: Safely merge to guarantee we NEVER destroy newly arrived Socket.io messages or decrypted cache
                     const newMessages = mergeMessages(currentMsgs, [...decryptedMessages, ...pendingMsgs]);
 
                     set(state => ({
@@ -680,35 +819,58 @@ export const useChatStore = create(
             },
 
             redecryptCurrentMessages: async () => {
-                const { messages, currentProjectId, activeRecipientId } = get();
-                if (!messages || messages.length === 0) return;
+                if (redecryptInFlightPromise) return redecryptInFlightPromise;
 
-                const hasPending = messages.some(m => 
-                    m.decryptionState || 
-                    m.originalCiphertext || 
-                    (typeof m.content === 'string' && m.content.startsWith('🔒 Encrypted'))
-                );
-                if (!hasPending) return;
+                redecryptInFlightPromise = (async () => {
+                    try {
+                        const { messages, currentProjectId } = get();
+                        if (!messages || messages.length === 0) return;
 
-                console.log('[E2EE] Re-decrypting messages with newly restored keys...');
-                const updated = await Promise.all(
-                    messages.map(async (msg) => {
-                        if (msg.decryptionState || (typeof msg.content === 'string' && msg.content.startsWith('🔒 Encrypted')) || msg.originalCiphertext) {
-                            const raw = {
-                                ...msg,
-                                content: msg.originalCiphertext || msg.content,
-                                encryptionVersion: 1
-                            };
-                            return await decryptSingleMessage(raw, activeRecipientId);
+                        const hasPending = messages.some(m => isEncryptedPlaceholder(m));
+                        if (!hasPending) return;
+
+                        await useAuthStore.getState()._initE2EEKeys();
+                        let { activeRecipientId } = get();
+                        if (!activeRecipientId) {
+                            const myId = useAuthStore.getState().user?._id?.toString();
+                            const otherMsg = messages.find(m => {
+                                const sId = typeof m.sender === 'object' ? m.sender?._id?.toString() : m.sender?.toString();
+                                return sId && sId !== myId;
+                            });
+                            if (otherMsg) {
+                                activeRecipientId = typeof otherMsg.sender === 'object' ? otherMsg.sender?._id?.toString() : otherMsg.sender?.toString();
+                                set({ activeRecipientId });
+                            }
                         }
-                        return msg;
-                    })
-                );
+                        if (activeRecipientId) {
+                            await getRecipientKeysData(activeRecipientId);
+                        }
 
-                set(state => ({
-                    messages: state.currentProjectId === currentProjectId ? updated : state.messages,
-                    messagesCache: currentProjectId ? { ...state.messagesCache, [currentProjectId]: updated } : state.messagesCache
-                }));
+                        console.log('[E2EE] Re-decrypting messages with local keys...');
+                        const updated = await Promise.all(
+                            messages.map(async (msg) => {
+                                if (isEncryptedPlaceholder(msg) && (msg.originalCiphertext || (msg.encryptionVersion === 1 && msg.iv))) {
+                                    const raw = {
+                                        ...msg,
+                                        content: msg.originalCiphertext || msg.content,
+                                        encryptionVersion: 1
+                                    };
+                                    return await decryptSingleMessage(raw, activeRecipientId);
+                                }
+                                return msg;
+                            })
+                        );
+
+                        set(state => ({
+                            messages: state.currentProjectId === currentProjectId ? updated : state.messages,
+                            messagesCache: currentProjectId ? { ...state.messagesCache, [currentProjectId]: updated } : state.messagesCache
+                        }));
+                    } finally {
+                        redecryptInFlightPromise = null;
+                    }
+                })();
+
+                return redecryptInFlightPromise;
             },
 
             loadMoreProjectMessages: async (projectId) => {
@@ -769,6 +931,11 @@ export const useChatStore = create(
                                 }
                             }
                         } catch (e) {}
+                    }
+
+                    await useAuthStore.getState()._initE2EEKeys();
+                    if (activeRecipientId) {
+                        await getRecipientKeysData(activeRecipientId);
                     }
 
                     const decryptedMessages = await Promise.all(
@@ -839,6 +1006,11 @@ export const useChatStore = create(
                                 }
                             }
                         } catch (e) {}
+                    }
+
+                    await useAuthStore.getState()._initE2EEKeys();
+                    if (activeRecipientId) {
+                        await getRecipientKeysData(activeRecipientId);
                     }
 
                     const decryptedMessages = await Promise.all(
