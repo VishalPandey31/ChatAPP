@@ -28,8 +28,8 @@ async function isProjectMember(projectId, userId) {
 
     const cacheKey = `${pid}:${uid}`;
     const cached = projectMembershipCache.get(cacheKey);
-    if (cached && (Date.now() - cached.ts < 15000)) {
-        return cached.allowed;
+    if (cached && cached.allowed && (Date.now() - cached.ts < 15000)) {
+        return true;
     }
 
     try {
@@ -38,7 +38,11 @@ async function isProjectMember(projectId, userId) {
             $or: [{ admin: uid }, { collaborators: uid }]
         });
         const allowed = Boolean(exists);
-        projectMembershipCache.set(cacheKey, { allowed, ts: Date.now() });
+        if (allowed) {
+            projectMembershipCache.set(cacheKey, { allowed: true, ts: Date.now() });
+        } else {
+            projectMembershipCache.delete(cacheKey);
+        }
         return allowed;
     } catch (e) {
         return false;

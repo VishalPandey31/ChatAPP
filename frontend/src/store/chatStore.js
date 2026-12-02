@@ -26,6 +26,7 @@ const importedPubKeyCache = new Map();
 const candidateSecretsCache = new Map();
 const candidateSecretsPromiseCache = new Map();
 const failedKeyPairCache = new Set();
+const encryptingClientMessageIds = new Set();
 let redecryptInFlightPromise = null;
 
 async function getCachedPrivateKey(cacheKey, jwkStr) {
@@ -739,7 +740,7 @@ export const useChatStore = create(
                 const pendingQueue = get().pendingMessages || [];
                 if (cached) {
                     cached.forEach(m => {
-                        if (m.status === 'SENDING' && !pendingQueue.some(p => p.payload.clientMessageId === m.clientMessageId)) {
+                        if (m.status === 'SENDING' && !encryptingClientMessageIds.has(m.clientMessageId) && !pendingQueue.some(p => p.payload.clientMessageId === m.clientMessageId)) {
                             m.status = 'FAILED';
                         }
                     });
@@ -1052,10 +1053,10 @@ export const useChatStore = create(
                         // RECONCILIATION
                         let newMessages = mergeMessages(existingMsgs, decryptedMessages);
 
-                        // Post-sync scrub: fail any SENDING messages not actively queued
+                        // Post-sync scrub: fail any SENDING messages not actively queued or encrypting
                         const pendingQ = state.pendingMessages || [];
                         newMessages.forEach(m => {
-                            if (m.status === 'SENDING' && !pendingQ.some(p => p.payload.clientMessageId === m.clientMessageId)) {
+                            if (m.status === 'SENDING' && !encryptingClientMessageIds.has(m.clientMessageId) && !pendingQ.some(p => p.payload.clientMessageId === m.clientMessageId)) {
                                 m.status = 'FAILED';
                             }
                         });
@@ -1325,6 +1326,7 @@ export const useChatStore = create(
                     }
 
                     // Inject synchronously to the UI cache so rendering is literally zero latency
+                    encryptingClientMessageIds.add(clientMessageId);
                     set(state => {
                         const newMessages = [...state.messages, optimisticMsg];
                         return {
@@ -1420,7 +1422,7 @@ export const useChatStore = create(
                             };
                             if (replyToId) payload.replyTo = replyToId;
 
-                            // Queue in pending messages
+                            // Queue in pending messages before releasing encrypting guard
                             set(state => {
                                 const newPending = [...(state.pendingMessages || [])];
                                 if (!newPending.some(p => p.payload.clientMessageId === clientMessageId)) {
@@ -1428,12 +1430,17 @@ export const useChatStore = create(
                                 }
                                 return { pendingMessages: newPending };
                             });
+                            encryptingClientMessageIds.delete(clientMessageId);
 
-                            // Get active socket
+                            // Get or initialize active socket
                             let sock = useAuthStore.getState().socket;
+                            if (!sock) {
+                                useAuthStore.getState().connectSocket();
+                                sock = useAuthStore.getState().socket;
+                            }
                             if (!sock || !sock.connected) {
                                 if (sock) sock.connect();
-                                // Wait up to 3s for connection
+                                // Wait up to 5s for connection
                                 await new Promise((r) => {
                                     sock = useAuthStore.getState().socket;
                                     if (sock && sock.connected) return r();
@@ -1442,7 +1449,10 @@ export const useChatStore = create(
                                         r();
                                     };
                                     if (sock) sock.once('connect', onConn);
-                                    setTimeout(r, 3000);
+                                    setTimeout(() => {
+                                        if (sock) sock.off('connect', onConn);
+                                        r();
+                                    }, 5000);
                                 });
                                 sock = useAuthStore.getState().socket;
                             }
@@ -1509,6 +1519,7 @@ export const useChatStore = create(
                                 }
                             });
                         } catch (outerErr) {
+                            encryptingClientMessageIds.delete(clientMessageId);
                             console.error("[Lifecycle] sendProjectMessage fatal error:", outerErr);
                             set(state => {
                                 const newPending = state.pendingMessages.filter(p => p.payload.clientMessageId !== clientMessageId);

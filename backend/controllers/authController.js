@@ -184,29 +184,38 @@ export const uploadPublicKey = async (req, res) => {
         }
 
         const effectiveKeyId = (typeof keyId === 'string' && keyId.trim()) ? keyId.trim().slice(0, 128) : 'legacy';
-        const user = await User.findById(req.user._id);
-        if (!user) return res.status(404).json({ message: 'User not found.' });
 
-        // Update active publicKey slot
-        user.publicKey = publicKey;
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const user = await User.findById(req.user._id);
+            if (!user) return res.status(404).json({ message: 'User not found.' });
 
-        // Deduplicate publicKeys array to eliminate redundant duplicates
-        let existingKeys = (user.publicKeys || []).filter(k => k && k.keyId !== effectiveKeyId);
-        existingKeys.push({ keyId: effectiveKeyId, publicKey, createdAt: new Date() });
+            // Update active publicKey slot
+            user.publicKey = publicKey;
 
-        // Keep legacy key + at most 30 recent unique keys
-        if (existingKeys.length > 30) {
-            const legacyEntry = existingKeys.find(k => k.keyId === 'legacy');
-            existingKeys = existingKeys.slice(-30);
-            if (legacyEntry && !existingKeys.some(k => k.keyId === 'legacy')) {
-                existingKeys.unshift(legacyEntry);
+            // Deduplicate publicKeys array to eliminate redundant duplicates
+            let existingKeys = (user.publicKeys || []).filter(k => k && k.keyId !== effectiveKeyId);
+            existingKeys.push({ keyId: effectiveKeyId, publicKey, createdAt: new Date() });
+
+            // Keep legacy key + at most 30 recent unique keys
+            if (existingKeys.length > 30) {
+                const legacyEntry = existingKeys.find(k => k.keyId === 'legacy');
+                existingKeys = existingKeys.slice(-30);
+                if (legacyEntry && !existingKeys.some(k => k.keyId === 'legacy')) {
+                    existingKeys.unshift(legacyEntry);
+                }
+            }
+
+            user.publicKeys = existingKeys;
+            try {
+                await user.save();
+                return res.status(200).json({ message: 'Public key registered successfully.', keyId: effectiveKeyId });
+            } catch (saveErr) {
+                if (saveErr.name === 'VersionError' && attempt < 2) {
+                    continue;
+                }
+                throw saveErr;
             }
         }
-
-        user.publicKeys = existingKeys;
-        await user.save();
-
-        res.status(200).json({ message: 'Public key registered successfully.', keyId: effectiveKeyId });
     } catch (error) {
         console.error(error);
         res.status(500).json({ message: 'Server Error' });

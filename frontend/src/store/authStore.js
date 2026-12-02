@@ -409,23 +409,42 @@ export const useAuthStore = create((set, get) => ({
         const user = get().user;
         if (!user) return;
 
+        const token = getAuthToken();
+        if (!token) return;
+
         const existingSocket = get().socket;
-        if (existingSocket && existingSocket.connected) {
-            return; // Socket already connected and healthy
-        }
         if (existingSocket) {
+            const sameToken = existingSocket.auth?.token === token;
+            if ((existingSocket.connected || existingSocket.active) && sameToken) {
+                return; // Socket already connected or actively handshaking with current token
+            }
             existingSocket.disconnect();
         }
 
-        const token = getAuthToken();
         const socket = io(BACKEND_URL, {
             auth: { token, userId: user._id },
             query: { userId: user._id },
-            transports: ['websocket', 'polling'],
+            transports: ['polling', 'websocket'],
             reconnection: true,
             reconnectionAttempts: Infinity,
             reconnectionDelay: 1000,
             reconnectionDelayMax: 5000
+        });
+
+        socket.on('connect_error', (err) => {
+            const msg = err?.message || '';
+            console.warn('[Socket] connect_error:', msg);
+            if (msg.includes('Authentication error:') && (
+                msg.includes('Token required') ||
+                msg.includes('Invalid token') ||
+                msg.includes('expired') ||
+                msg.includes('Account inactive')
+            )) {
+                setAuthToken(null);
+                Cookies.remove('token');
+                socket.disconnect();
+                set({ user: null, socket: null, isCheckingAuth: false });
+            }
         });
 
         socket.on('connect', () => {
