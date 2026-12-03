@@ -46,6 +46,40 @@ async function getCachedPublicKey(jwkStr) {
     return pub;
 }
 
+export const invalidatePeerLatestSecret = (recipientId, newKeyId = null, newPublicKey = null) => {
+    if (!recipientId) return;
+    const prefix = `${recipientId}_`;
+    for (const key of sharedSecretCache.keys()) {
+        if (key.startsWith(prefix) && key.endsWith('_LATEST')) {
+            sharedSecretCache.delete(key);
+        }
+    }
+    for (const key of sharedSecretPromiseCache.keys()) {
+        if (key.startsWith(prefix) && key.endsWith('_LATEST')) {
+            sharedSecretPromiseCache.delete(key);
+        }
+    }
+    candidateSecretsCache.delete(recipientId);
+    for (const key of failedKeyPairCache) {
+        if (key.startsWith(prefix)) failedKeyPairCache.delete(key);
+    }
+
+    if (newPublicKey) {
+        const existing = recipientKeysMemoryCache.get(recipientId)?.data || { publicKeys: [] };
+        const existingArr = Array.isArray(existing.publicKeys) ? existing.publicKeys.filter(k => k && k.keyId !== newKeyId) : [];
+        if (newKeyId) {
+            existingArr.push({ keyId: newKeyId, publicKey: newPublicKey, createdAt: new Date().toISOString() });
+        }
+        const updated = { publicKey: newPublicKey, publicKeys: existingArr };
+        recipientKeysMemoryCache.set(recipientId, { data: updated, timestamp: Date.now() });
+        try {
+            localStorage.setItem(`e2ee_peer_keys_${recipientId}`, JSON.stringify(updated));
+        } catch (e) {}
+    } else {
+        recipientKeysMemoryCache.delete(recipientId);
+    }
+};
+
 export const clearUserEncryptionCache = (userId) => {
     if (userId) {
         sharedSecretCache.delete(userId);
@@ -73,7 +107,7 @@ export const clearUserEncryptionCache = (userId) => {
 async function getRecipientKeysData(recipientId, forceRefresh = false) {
     if (!recipientId) return null;
     const cached = recipientKeysMemoryCache.get(recipientId);
-    if (!forceRefresh && cached && (Date.now() - cached.timestamp < 60000)) {
+    if (!forceRefresh && cached && (Date.now() - cached.timestamp < 15000)) {
         return cached.data;
     }
 
@@ -87,11 +121,28 @@ async function getRecipientKeysData(recipientId, forceRefresh = false) {
             const res = await apiFetch(`/api/auth/keys/${recipientId}`, { timeout: 12000 });
             if (res.ok) {
                 const data = await res.json();
+                const prevActivePub = cached?.data?.publicKey;
+                const prevCount = cached?.data?.publicKeys?.length || 0;
+                const keysChanged = (prevActivePub && data.publicKey && prevActivePub !== data.publicKey) ||
+                    (Array.isArray(data.publicKeys) && data.publicKeys.length !== prevCount);
                 recipientKeysMemoryCache.set(recipientId, { data, timestamp: Date.now() });
-                if (forceRefresh) {
-                    candidateSecretsCache.delete(recipientId);
-                    for (const k of failedKeyPairCache) {
-                        if (k.startsWith(`${recipientId}_`)) failedKeyPairCache.delete(k);
+                if (forceRefresh || keysChanged) {
+                    const prefix = `${recipientId}_`;
+                    for (const key of sharedSecretCache.keys()) {
+                        if (key.startsWith(prefix) && key.endsWith('_LATEST')) {
+                            sharedSecretCache.delete(key);
+                        }
+                    }
+                    for (const key of sharedSecretPromiseCache.keys()) {
+                        if (key.startsWith(prefix) && key.endsWith('_LATEST')) {
+                            sharedSecretPromiseCache.delete(key);
+                        }
+                    }
+                    if (keysChanged) {
+                        candidateSecretsCache.delete(recipientId);
+                        for (const k of failedKeyPairCache) {
+                            if (k.startsWith(prefix)) failedKeyPairCache.delete(k);
+                        }
                     }
                 }
                 try {
@@ -166,7 +217,18 @@ async function getSharedSecret(recipientId, myRequiredKeyId = null, theirRequire
     const cacheKey = `${recipientId}_${myRequiredKeyId || 'leg'}_${theirRequiredKeyId || 'leg'}`;
 
     if (sharedSecretCache.has(cacheKey)) {
-        return sharedSecretCache.get(cacheKey);
+        const cachedSecret = sharedSecretCache.get(cacheKey);
+        if (theirRequiredKeyId !== 'LATEST') {
+            return cachedSecret;
+        }
+        // For LATEST encryption target, verify freshness (15s) and match against newest cached peer publicKey
+        const memKeys = recipientKeysMemoryCache.get(recipientId);
+        const isFresh = (Date.now() - (cachedSecret?._ts || 0) < 15000);
+        const matchesLatestPub = !memKeys?.data?.publicKey || (memKeys.data.publicKey === cachedSecret?.theirPublicKey);
+        if (isFresh && matchesLatestPub) {
+            return cachedSecret;
+        }
+        sharedSecretCache.delete(cacheKey);
     }
     if (sharedSecretPromiseCache.has(cacheKey)) {
         return sharedSecretPromiseCache.get(cacheKey);
@@ -266,7 +328,7 @@ async function getSharedSecret(recipientId, myRequiredKeyId = null, theirRequire
             const recipientPublicKey = await getCachedPublicKey(theirPublicKeyJwk);
             const sharedKey = await deriveSharedSecret(myPrivateKey, recipientPublicKey);
 
-            const resultObj = { sharedKey, theirKeyId: resolvedTheirKeyId };
+            const resultObj = { sharedKey, theirKeyId: resolvedTheirKeyId, theirPublicKey: theirPublicKeyJwk, _ts: Date.now() };
             sharedSecretCache.set(cacheKey, resultObj);
             return resultObj;
                 })(),
@@ -385,18 +447,25 @@ async function decryptSingleMessage(msg, activeRecipientId) {
             ? `${recipientId}_${myRequiredKeyId}_${theirRequiredKeyId}`
             : null;
 
-        const tryDecryptCipher = async (ciphertext, iv) => {
+        const tryDecryptCipher = async (
+            ciphertext,
+            iv,
+            targetSharedKey = sharedKey,
+            targetExactPairKey = exactPairKey,
+            targetMyKeyId = myRequiredKeyId,
+            targetTheirKeyId = theirRequiredKeyId
+        ) => {
             if (!ciphertext) return null;
 
             // Fast skip if this exact (recipientId, myKeyId, theirKeyId) pair was already exhaustively verified as unrecoverable
-            if (exactPairKey && failedKeyPairCache.has(exactPairKey)) {
+            if (targetExactPairKey && failedKeyPairCache.has(targetExactPairKey)) {
                 return null;
             }
 
             // 1. Primary: Try with matching derived sharedKey
-            if (sharedKey) {
+            if (targetSharedKey) {
                 try {
-                    return await decryptMessage(ciphertext, iv, sharedKey);
+                    return await decryptMessage(ciphertext, iv, targetSharedKey);
                 } catch (e) {
                     // signature mismatch / wrong key, continue to fallbacks
                 }
@@ -405,7 +474,7 @@ async function decryptSingleMessage(msg, activeRecipientId) {
             // 2. Fallback: Try with current active latest secret key
             try {
                 const latestObj = await getSharedSecret(recipientId, null, 'LATEST');
-                if (latestObj && latestObj.sharedKey && latestObj.sharedKey !== sharedKey) {
+                if (latestObj && latestObj.sharedKey && latestObj.sharedKey !== targetSharedKey) {
                     return await decryptMessage(ciphertext, iv, latestObj.sharedKey);
                 }
             } catch (e) {}
@@ -413,7 +482,7 @@ async function decryptSingleMessage(msg, activeRecipientId) {
             // 3. Fallback: Try with legacy secret key
             try {
                 const legacyObj = await getSharedSecret(recipientId, 'legacy', 'legacy');
-                if (legacyObj && legacyObj.sharedKey && legacyObj.sharedKey !== sharedKey) {
+                if (legacyObj && legacyObj.sharedKey && legacyObj.sharedKey !== targetSharedKey) {
                     return await decryptMessage(ciphertext, iv, legacyObj.sharedKey);
                 }
             } catch (e) {}
@@ -520,8 +589,8 @@ async function decryptSingleMessage(msg, activeRecipientId) {
                             if (decrypted !== null && decrypted !== undefined) {
                                 const winCacheKey = `${recipientId}_${item.mKeyId}_${item.theirKeyId}`;
                                 sharedSecretCache.set(winCacheKey, { sharedKey: item.sharedKey, theirKeyId: item.theirKeyId });
-                                const origKey = `${recipientId}_${myRequiredKeyId || 'leg'}_${theirRequiredKeyId || 'leg'}`;
-                                sharedSecretCache.set(origKey, { sharedKey: item.sharedKey, theirKeyId: item.theirKeyId });
+                                const origKey = `${recipientId}_${targetMyKeyId || 'leg'}_${targetTheirKeyId || 'leg'}`;
+                                sharedSecretCache.set(origKey, { sharedKey: item.sharedKey, theirKeyId: item.theirKeyId, _ts: Date.now() });
                                 return decrypted;
                             }
                         } catch (decErr) {
@@ -533,8 +602,8 @@ async function decryptSingleMessage(msg, activeRecipientId) {
                 console.warn('[E2EE] Exhaustive recovery attempt warning:', exErr);
             }
 
-            if (exactPairKey) {
-                failedKeyPairCache.add(exactPairKey);
+            if (targetExactPairKey) {
+                failedKeyPairCache.add(targetExactPairKey);
             }
             return null;
         };
@@ -560,13 +629,31 @@ async function decryptSingleMessage(msg, activeRecipientId) {
             }
         }
 
-        // Decrypt inner reply if needed
+        // Decrypt inner reply if needed using its OWN senderKeyId/recipientKeyId pair
         if (innerNeedsDecryption) {
             const targetCipher = decryptedMsg.replyTo.originalCiphertext || decryptedMsg.replyTo.content;
-            const replyPlaintext = await tryDecryptCipher(targetCipher, decryptedMsg.replyTo.iv);
+            const replySenderId = typeof decryptedMsg.replyTo.sender === 'object' ? (decryptedMsg.replyTo.sender?._id || decryptedMsg.replyTo.sender?.id)?.toString() : decryptedMsg.replyTo.sender?.toString();
+            let replyMyKeyId = null;
+            let replyTheirKeyId = null;
+            if (replySenderId && myId && replySenderId === myId) {
+                replyMyKeyId = decryptedMsg.replyTo.senderKeyId || null;
+                replyTheirKeyId = decryptedMsg.replyTo.recipientKeyId || null;
+            } else {
+                replyMyKeyId = decryptedMsg.replyTo.recipientKeyId || null;
+                replyTheirKeyId = decryptedMsg.replyTo.senderKeyId || null;
+            }
+            let replySharedKey = sharedKey;
+            if (replyMyKeyId || replyTheirKeyId) {
+                const replySecret = await getSharedSecret(recipientId, replyMyKeyId, replyTheirKeyId);
+                replySharedKey = replySecret ? replySecret.sharedKey : null;
+            }
+            const replyExactPairKey = (replyMyKeyId && replyTheirKeyId)
+                ? `${recipientId}_${replyMyKeyId}_${replyTheirKeyId}`
+                : null;
+            const replyPlaintext = await tryDecryptCipher(targetCipher, decryptedMsg.replyTo.iv, replySharedKey, replyExactPairKey, replyMyKeyId, replyTheirKeyId);
             decryptedMsg.replyTo = {
                 id: decryptedMsg.replyTo._id || decryptedMsg.replyTo.id,
-                senderId: typeof decryptedMsg.replyTo.sender === 'object' ? (decryptedMsg.replyTo.sender._id || decryptedMsg.replyTo.sender.id) : decryptedMsg.replyTo.sender,
+                senderId: replySenderId,
                 text: replyPlaintext !== null ? replyPlaintext : '🔒 Encrypted message',
                 messageType: decryptedMsg.replyTo.messageType || 'TEXT'
             };
@@ -822,7 +909,7 @@ export const useChatStore = create(
                     // Pre-warm local private key & single peer key fetch ONCE before batch decryption
                     await useAuthStore.getState()._initE2EEKeys();
                     if (activeRecipientId) {
-                        await getRecipientKeysData(activeRecipientId);
+                        await getRecipientKeysData(activeRecipientId, true);
                     }
 
                     // PARALLEL BATCH DECRYPTION: Resolves all E2EE messages including deep nested replyTos before DOM insertion
@@ -1040,7 +1127,7 @@ export const useChatStore = create(
 
                     await useAuthStore.getState()._initE2EEKeys();
                     if (activeRecipientId) {
-                        await getRecipientKeysData(activeRecipientId);
+                        await getRecipientKeysData(activeRecipientId, true);
                     }
 
                     const decryptedMessages = await Promise.all(
@@ -1635,6 +1722,17 @@ export const useChatStore = create(
                 const myId = useAuthStore.getState().user?._id?.toString();
                 const senderId = typeof msg.sender === 'object' ? msg.sender?._id?.toString() : msg.sender?.toString();
                 const isOwnMessage = senderId === myId;
+
+                // If peer sent a live message using a newer senderKeyId than our cached LATEST target, refresh LATEST immediately
+                if (!isOwnMessage && senderId && msg.senderKeyId) {
+                    const cachedKeys = recipientKeysMemoryCache.get(senderId)?.data;
+                    const cachedLatestObj = Array.from(sharedSecretCache.entries()).find(([k]) => k.startsWith(`${senderId}_`) && k.endsWith('_LATEST'))?.[1];
+                    if ((cachedLatestObj && cachedLatestObj.theirKeyId && cachedLatestObj.theirKeyId !== msg.senderKeyId) ||
+                        (cachedKeys && cachedKeys.publicKey && !cachedKeys.publicKeys?.some(pk => pk.keyId === msg.senderKeyId && pk.publicKey === cachedKeys.publicKey))) {
+                        invalidatePeerLatestSecret(senderId);
+                        getRecipientKeysData(senderId, true).catch(() => {});
+                    }
+                }
 
                 // Decrypt the incoming message and any nested replies using the unified pipeline
                 let decryptedMsg = await decryptSingleMessage(msg, activeRecipientId);

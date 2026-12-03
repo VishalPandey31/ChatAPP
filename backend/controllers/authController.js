@@ -208,6 +208,25 @@ export const uploadPublicKey = async (req, res) => {
             user.publicKeys = existingKeys;
             try {
                 await user.save();
+
+                // Notify online peers in shared projects so they immediately switch LATEST encryption target
+                try {
+                    const io = req.app.get('io');
+                    if (io) {
+                        const sharedProjects = await Project.find({
+                            $or: [{ admin: req.user._id }, { collaborators: req.user._id }]
+                        }).select('_id').lean();
+                        const payload = {
+                            userId: String(req.user._id),
+                            keyId: effectiveKeyId,
+                            publicKey
+                        };
+                        sharedProjects.forEach(p => {
+                            io.to(String(p._id)).emit('e2ee:peer_key_updated', payload);
+                        });
+                    }
+                } catch (emitErr) {}
+
                 return res.status(200).json({ message: 'Public key registered successfully.', keyId: effectiveKeyId });
             } catch (saveErr) {
                 if (saveErr.name === 'VersionError' && attempt < 2) {

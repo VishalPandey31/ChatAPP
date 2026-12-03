@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { io } from 'socket.io-client';
 import Cookies from 'js-cookie';
 import { useProjectStore } from './projectStore';
-import { useChatStore, clearUserEncryptionCache } from './chatStore';
+import { useChatStore, clearUserEncryptionCache, invalidatePeerLatestSecret } from './chatStore';
 import { apiFetch, setAuthToken, getAuthToken } from '../utils/api';
 import {
     generateKeyPair,
@@ -503,6 +503,13 @@ export const useAuthStore = create((set, get) => ({
         socket.on('project:updated', (updatedProject) => {
             console.log('[Socket] Project updated:', updatedProject?.name);
             useProjectStore.getState().updateProjectRealtime(updatedProject);
+        });
+
+        socket.on('e2ee:peer_key_updated', ({ userId, keyId, publicKey }) => {
+            const myId = get().user?._id?.toString();
+            if (userId && String(userId) !== myId) {
+                invalidatePeerLatestSecret(String(userId), keyId, publicKey);
+            }
         });
 
         socket.connect();

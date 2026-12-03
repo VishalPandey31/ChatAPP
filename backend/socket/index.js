@@ -370,7 +370,7 @@ export const socketHandler = (io) => {
 
                 msg = await msg.populate('sender', 'name email profilePicture');
                 msg = await msg.populate('receiver', 'name email profilePicture');
-                msg = await msg.populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt', populate: { path: 'sender', select: 'name email' } });
+                msg = await msg.populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt senderKeyId recipientKeyId', populate: { path: 'sender', select: 'name email' } });
 
                 if (!isDuplicateReplay) {
                     io.to(String(projectId)).emit("receive_project_message", msg);

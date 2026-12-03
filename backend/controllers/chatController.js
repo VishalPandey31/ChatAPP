@@ -72,7 +72,7 @@ export const getProjectMessages = async (req, res) => {
             Message.find(query)
                 .select('sender receiver projectId content iv encryptionVersion messageType replyTo clientMessageId edited deleted reactions status createdAt callMeta senderKeyId recipientKeyId')
                 .populate('sender', 'name email')
-                .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt', populate: { path: 'sender', select: 'name email' } })
+                .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt senderKeyId recipientKeyId', populate: { path: 'sender', select: 'name email' } })
                 .sort(beforeId || afterId ? { _id: -1 } : { createdAt: -1, _id: -1 })
                 .limit(limit)
                 .lean()
@@ -138,7 +138,7 @@ export const recoverRecentMessages = async (req, res) => {
         const messages = await Message.find({ projectId })
             .select('sender receiver projectId content iv encryptionVersion messageType replyTo clientMessageId edited deleted reactions status createdAt callMeta senderKeyId recipientKeyId')
             .populate('sender', 'name email profilePicture')
-            .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted', populate: { path: 'sender', select: 'name email' } })
+            .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt senderKeyId recipientKeyId', populate: { path: 'sender', select: 'name email' } })
             .sort({ createdAt: -1, _id: -1 })
             .limit(limit)
             .lean();
