@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, KeyRound, Upload, Download, Trash2, ShieldCheck, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { X, KeyRound, Upload, Download, Trash2, ShieldCheck, AlertCircle, CheckCircle2, Eye, EyeOff } from 'lucide-react';
 import { apiFetch } from '../utils/api';
 import { useAuthStore } from '../store/authStore';
 import { encryptKeyRingWithPassphrase, decryptKeyRingWithPassphrase } from '../utils/cryptoUtils';
@@ -8,6 +8,7 @@ export default function DeviceKeySyncModal({ isOpen, onClose }) {
     const { exportDeviceKeyRingPayload, mergeDeviceKeysIntoLocal, myCurrentKeyId, myKeyRing } = useAuthStore();
     const [mode, setMode] = useState('import'); // 'export' | 'import'
     const [passphrase, setPassphrase] = useState('');
+    const [showPassphrase, setShowPassphrase] = useState(false);
     const [busy, setBusy] = useState(false);
     const [status, setStatus] = useState(null); // { type: 'ok' | 'err', text: string }
 
@@ -174,25 +175,46 @@ export default function DeviceKeySyncModal({ isOpen, onClose }) {
                             ? 'Step 1 (PC par): Secret Sync Passphrase set karo (min 6 chars)'
                             : 'Step 2 (Phone par): Same Sync Passphrase daal kar PC keys merge karo'}
                     </label>
-                    <input
-                        type="password"
-                        value={passphrase}
-                        onChange={(e) => setPassphrase(e.target.value)}
-                        placeholder="Enter secret sync passphrase..."
-                        autoComplete="off"
-                        style={{
-                            width: '100%',
-                            padding: '11px 12px',
-                            borderRadius: '8px',
-                            backgroundColor: '#020617',
-                            border: '1px solid #334155',
-                            color: '#F8FAFC',
-                            fontSize: '14px',
-                            outline: 'none',
-                            boxSizing: 'border-box',
-                            marginBottom: '12px'
-                        }}
-                    />
+                    <div style={{ position: 'relative', marginBottom: '12px' }}>
+                        <input
+                            type={showPassphrase ? 'text' : 'password'}
+                            value={passphrase}
+                            onChange={(e) => setPassphrase(e.target.value)}
+                            placeholder="Enter secret sync passphrase..."
+                            autoComplete="off"
+                            style={{
+                                width: '100%',
+                                padding: '11px 40px 11px 12px',
+                                borderRadius: '8px',
+                                backgroundColor: '#020617',
+                                border: '1px solid #334155',
+                                color: '#F8FAFC',
+                                fontSize: '14px',
+                                outline: 'none',
+                                boxSizing: 'border-box'
+                            }}
+                        />
+                        <button
+                            type="button"
+                            onClick={() => setShowPassphrase(v => !v)}
+                            aria-label={showPassphrase ? 'Hide passphrase' : 'Show passphrase'}
+                            style={{
+                                position: 'absolute',
+                                right: '10px',
+                                top: '50%',
+                                transform: 'translateY(-50%)',
+                                background: 'transparent',
+                                border: 'none',
+                                color: '#94A3B8',
+                                cursor: 'pointer',
+                                display: 'flex',
+                                alignItems: 'center',
+                                padding: '4px'
+                            }}
+                        >
+                            {showPassphrase ? <EyeOff size={17} /> : <Eye size={17} />}
+                        </button>
+                    </div>
                     <button
                         type="submit"
                         disabled={busy}
