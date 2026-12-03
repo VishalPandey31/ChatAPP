@@ -104,6 +104,14 @@ const messageSchema = new mongoose.Schema({
     viewedAt: {
         type: Date,
         default: null
+    },
+    extraEnvelopes: {
+        type: [{
+            recipientKeyId: { type: String, required: true },
+            content: { type: String, required: true },
+            iv: { type: String, default: null }
+        }],
+        default: []
     }
 }, { timestamps: true });
 

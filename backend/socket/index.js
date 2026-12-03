@@ -17,6 +17,40 @@ webpush.setVapidDetails(
 let connectedUsers = new Map(); // socket.id -> userId
 let userSockets = new Map(); // userId -> Set of socket.id
 const projectMembershipCache = new Map(); // `${projectId}:${userId}` -> { allowed, ts }
+const peerRelationshipCache = new Map(); // `${minId}:${maxId}` -> { allowed, ts }
+
+async function arePeers(userA, userB) {
+    if (!userA || !userB) return false;
+    const a = String(userA);
+    const b = String(userB);
+    if (a === b) return true;
+    if (!mongoose.Types.ObjectId.isValid(a) || !mongoose.Types.ObjectId.isValid(b)) return false;
+    const cacheKey = a < b ? `${a}:${b}` : `${b}:${a}`;
+    const cached = peerRelationshipCache.get(cacheKey);
+    if (cached && cached.allowed && (Date.now() - cached.ts < 15000)) {
+        return true;
+    }
+    try {
+        const [sharedProject, sharedChat] = await Promise.all([
+            Project.exists({
+                $and: [
+                    { $or: [{ admin: a }, { collaborators: a }] },
+                    { $or: [{ admin: b }, { collaborators: b }] }
+                ]
+            }),
+            Chat.exists({ participants: { $all: [a, b] } })
+        ]);
+        const allowed = Boolean(sharedProject || sharedChat);
+        if (allowed) {
+            peerRelationshipCache.set(cacheKey, { allowed: true, ts: Date.now() });
+        } else {
+            peerRelationshipCache.delete(cacheKey);
+        }
+        return allowed;
+    } catch (e) {
+        return false;
+    }
+}
 
 async function isProjectMember(projectId, userId) {
     if (!projectId || !userId) return false;
@@ -214,6 +248,7 @@ export const socketHandler = (io) => {
 
                 if (!receiverId || !mongoose.Types.ObjectId.isValid(String(receiverId))) return;
                 if (typeof content !== 'string' || !content) return;
+                if (!(await arePeers(senderId, receiverId))) return;
 
                 const receiver = await User.findById(receiverId).select('_id accountStatus approvalStatus pushSubscriptions');
                 if (!receiver || receiver.accountStatus !== 'ACTIVE') return;
@@ -300,7 +335,7 @@ export const socketHandler = (io) => {
                     return;
                 }
 
-                const { senderId, projectId, content, messageType, replyTo, clientMessageId, iv, encryptionVersion, senderKeyId, recipientKeyId, selfDestructDuration, viewOnce } = data;
+                const { senderId, projectId, content, messageType, replyTo, clientMessageId, iv, encryptionVersion, senderKeyId, recipientKeyId, extraEnvelopes, selfDestructDuration, viewOnce } = data;
 
                 // Strictly enforce senderId matches JWT-verified authUserId
                 if (senderId && String(senderId) !== authUserId) {
@@ -352,6 +387,20 @@ export const socketHandler = (io) => {
                 }
                 if (clientMessageId) {
                     msgData.clientMessageId = String(clientMessageId);
+                }
+                if (Array.isArray(extraEnvelopes) && extraEnvelopes.length > 0 && (!messageType || messageType === 'TEXT')) {
+                    msgData.extraEnvelopes = extraEnvelopes
+                        .slice(0, 3)
+                        .filter(env =>
+                            env &&
+                            typeof env.recipientKeyId === 'string' && env.recipientKeyId.length > 0 && env.recipientKeyId.length <= 128 &&
+                            typeof env.content === 'string' && env.content.length > 0 && env.content.length <= 65536
+                        )
+                        .map(env => ({
+                            recipientKeyId: env.recipientKeyId,
+                            content: env.content,
+                            iv: typeof env.iv === 'string' && env.iv.length <= 128 ? env.iv : null
+                        }));
                 }
 
                 let msg;
@@ -493,7 +542,7 @@ export const socketHandler = (io) => {
                     await msg.save();
                     const populatedMsg = await Message.findById(messageId)
                         .populate('sender', 'name email profilePicture')
-                        .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt', populate: { path: 'sender', select: 'name email' } });
+                        .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt senderKeyId recipientKeyId', populate: { path: 'sender', select: 'name email' } });
                     io.to(String(msg.projectId)).emit("message_edited", populatedMsg);
                     if (typeof callback === 'function') callback({ status: 'ok', message: populatedMsg });
                 } else {
@@ -548,7 +597,7 @@ export const socketHandler = (io) => {
                 await msg.save();
                 const populatedMsg = await Message.findById(messageId)
                     .populate('sender', 'name email profilePicture')
-                    .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt', populate: { path: 'sender', select: 'name email' } });
+                    .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt senderKeyId recipientKeyId', populate: { path: 'sender', select: 'name email' } });
                 io.to(String(msg.projectId)).emit("message_reaction_updated", populatedMsg);
             } catch (err) { console.error("Reaction error:", err); }
         });
@@ -603,8 +652,9 @@ export const socketHandler = (io) => {
             }
         });
 
-        socket.on("typing", ({ receiverId }) => {
+        socket.on("typing", async ({ receiverId }) => {
             if (!socket.isApproved || !receiverId) return;
+            if (!(await arePeers(authUserId, receiverId))) return;
             const receiverSockets = userSockets.get(String(receiverId));
             if (receiverSockets) {
                 receiverSockets.forEach(socketId => {
@@ -613,10 +663,11 @@ export const socketHandler = (io) => {
             }
         });
 
-        // Voice & Video Call Signaling (JWT-verified identity)
+        // Voice & Video Call Signaling (JWT-verified identity + peer check)
         socket.on("call-user", async (data) => {
             if (!socket.isApproved || !data) return;
             const { receiverId, callId, callerName, callerAvatar, callerEmail, callType } = data;
+            if (!(await arePeers(authUserId, receiverId))) return;
             const receiverSockets = userSockets.get(String(receiverId));
             if (receiverSockets && receiverSockets.size > 0) {
                 receiverSockets.forEach(socketId => {
@@ -634,9 +685,10 @@ export const socketHandler = (io) => {
             }
         });
 
-        socket.on("accept-call", (data) => {
+        socket.on("accept-call", async (data) => {
             if (!socket.isApproved || !data) return;
             const { callerId, callId, callType } = data;
+            if (!(await arePeers(authUserId, callerId))) return;
             const callerSockets = userSockets.get(String(callerId));
             if (callerSockets) {
                 callerSockets.forEach(socketId => {
@@ -645,9 +697,10 @@ export const socketHandler = (io) => {
             }
         });
 
-        socket.on("reject-call", (data) => {
+        socket.on("reject-call", async (data) => {
             if (!socket.isApproved || !data) return;
             const { callerId, callId, reason } = data;
+            if (!(await arePeers(authUserId, callerId))) return;
             const callerSockets = userSockets.get(String(callerId));
             if (callerSockets) {
                 callerSockets.forEach(socketId => {
@@ -656,9 +709,10 @@ export const socketHandler = (io) => {
             }
         });
 
-        socket.on("end-call", (data) => {
+        socket.on("end-call", async (data) => {
             if (!socket.isApproved || !data) return;
             const { targetId, callId } = data;
+            if (!(await arePeers(authUserId, targetId))) return;
             const targetSockets = userSockets.get(String(targetId));
             if (targetSockets) {
                 targetSockets.forEach(socketId => {
@@ -667,9 +721,10 @@ export const socketHandler = (io) => {
             }
         });
 
-        socket.on("webrtc-offer", (data) => {
+        socket.on("webrtc-offer", async (data) => {
             if (!socket.isApproved || !data) return;
             const { targetId, offer, callId } = data;
+            if (!(await arePeers(authUserId, targetId))) return;
             const targetSockets = userSockets.get(String(targetId));
             if (targetSockets) {
                 targetSockets.forEach(socketId => {
@@ -678,9 +733,10 @@ export const socketHandler = (io) => {
             }
         });
 
-        socket.on("webrtc-answer", (data) => {
+        socket.on("webrtc-answer", async (data) => {
             if (!socket.isApproved || !data) return;
             const { targetId, answer, callId } = data;
+            if (!(await arePeers(authUserId, targetId))) return;
             const targetSockets = userSockets.get(String(targetId));
             if (targetSockets) {
                 targetSockets.forEach(socketId => {
@@ -689,9 +745,10 @@ export const socketHandler = (io) => {
             }
         });
 
-        socket.on("webrtc-ice-candidate", (data) => {
+        socket.on("webrtc-ice-candidate", async (data) => {
             if (!socket.isApproved || !data) return;
             const { targetId, candidate, callId } = data;
+            if (!(await arePeers(authUserId, targetId))) return;
             const targetSockets = userSockets.get(String(targetId));
             if (targetSockets) {
                 targetSockets.forEach(socketId => {

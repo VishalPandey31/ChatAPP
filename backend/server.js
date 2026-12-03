@@ -76,6 +76,7 @@ app.use('/api/auth/admin/login', authLimiter);
 app.use('/api/auth/user/login', authLimiter);
 app.use('/api/auth/admin/register', authLimiter);
 app.use('/api/auth/face/unlock-password', authLimiter);
+app.use('/api/auth/keys/backup', authLimiter);
 
 app.use('/api/auth', authRoutes);
 app.use('/api/admin', adminRoutes);

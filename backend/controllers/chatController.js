@@ -70,7 +70,7 @@ export const getProjectMessages = async (req, res) => {
         const [project, messages] = await Promise.all([
             Project.findById(projectId).select('admin collaborators').lean(),
             Message.find(query)
-                .select('sender receiver projectId content iv encryptionVersion messageType replyTo clientMessageId edited deleted reactions status createdAt callMeta senderKeyId recipientKeyId')
+                .select('sender receiver projectId content iv encryptionVersion messageType replyTo clientMessageId edited deleted reactions status createdAt callMeta senderKeyId recipientKeyId extraEnvelopes')
                 .populate('sender', 'name email')
                 .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt senderKeyId recipientKeyId', populate: { path: 'sender', select: 'name email' } })
                 .sort(beforeId || afterId ? { _id: -1 } : { createdAt: -1, _id: -1 })
@@ -136,7 +136,7 @@ export const recoverRecentMessages = async (req, res) => {
         if (!isMember) return res.status(403).json({ message: 'Unauthorized project recovery' });
 
         const messages = await Message.find({ projectId })
-            .select('sender receiver projectId content iv encryptionVersion messageType replyTo clientMessageId edited deleted reactions status createdAt callMeta senderKeyId recipientKeyId')
+            .select('sender receiver projectId content iv encryptionVersion messageType replyTo clientMessageId edited deleted reactions status createdAt callMeta senderKeyId recipientKeyId extraEnvelopes')
             .populate('sender', 'name email profilePicture')
             .populate({ path: 'replyTo', select: 'content sender iv encryptionVersion messageType deleted createdAt senderKeyId recipientKeyId', populate: { path: 'sender', select: 'name email' } })
             .sort({ createdAt: -1, _id: -1 })

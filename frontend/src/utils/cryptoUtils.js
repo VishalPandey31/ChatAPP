@@ -186,6 +186,97 @@ export async function deriveBackupKey(password, salt) {
 }
 
 // Helpers
+export async function encryptKeyRingWithPassphrase(keyRingObj, passphrase) {
+    if (!passphrase || typeof passphrase !== 'string' || passphrase.length < 6) {
+        throw new Error('Sync passphrase must be at least 6 characters.');
+    }
+    const enc = new TextEncoder();
+    const saltBytes = window.crypto.getRandomValues(new Uint8Array(16));
+    const ivBytes = window.crypto.getRandomValues(new Uint8Array(12));
+
+    const keyMaterial = await window.crypto.subtle.importKey(
+        "raw",
+        enc.encode(passphrase),
+        { name: "PBKDF2" },
+        false,
+        ["deriveKey"]
+    );
+    const aesKey = await window.crypto.subtle.deriveKey(
+        {
+            name: "PBKDF2",
+            salt: saltBytes,
+            iterations: 200000,
+            hash: "SHA-256"
+        },
+        keyMaterial,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt"]
+    );
+
+    const plaintextBytes = enc.encode(JSON.stringify(keyRingObj));
+    const cipherBuf = await window.crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: ivBytes },
+        aesKey,
+        plaintextBytes
+    );
+
+    return {
+        encryptedKeyRing: JSON.stringify({
+            v: 2,
+            salt: bufferToBase64(saltBytes),
+            ciphertext: bufferToBase64(cipherBuf)
+        }),
+        encryptedKeyRingIv: bufferToBase64(ivBytes)
+    };
+}
+
+export async function decryptKeyRingWithPassphrase(encryptedKeyRingStr, ivBase64, passphrase) {
+    if (!passphrase || typeof passphrase !== 'string') {
+        throw new Error('Passphrase is required.');
+    }
+    const envelope = JSON.parse(encryptedKeyRingStr);
+    if (!envelope || envelope.v !== 2 || !envelope.salt || !envelope.ciphertext) {
+        throw new Error('Invalid or unsupported key sync format.');
+    }
+
+    const enc = new TextEncoder();
+    const saltBytes = new Uint8Array(base64ToBuffer(envelope.salt));
+    const ivBytes = new Uint8Array(base64ToBuffer(ivBase64));
+    const cipherBuf = base64ToBuffer(envelope.ciphertext);
+
+    const keyMaterial = await window.crypto.subtle.importKey(
+        "raw",
+        enc.encode(passphrase),
+        { name: "PBKDF2" },
+        false,
+        ["deriveKey"]
+    );
+    const aesKey = await window.crypto.subtle.deriveKey(
+        {
+            name: "PBKDF2",
+            salt: saltBytes,
+            iterations: 200000,
+            hash: "SHA-256"
+        },
+        keyMaterial,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["decrypt"]
+    );
+
+    try {
+        const plainBuf = await window.crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: ivBytes },
+            aesKey,
+            cipherBuf
+        );
+        return JSON.parse(new TextDecoder().decode(plainBuf));
+    } catch {
+        throw new Error('Incorrect sync passphrase or corrupted bundle.');
+    }
+}
+
 export function generateKeyId() {
     return crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
 }

@@ -286,14 +286,64 @@ export const getPublicKey = async (req, res) => {
     }
 };
 
-// @desc Cloud Backup disabled - Strict Device-Local E2EE
+// @desc Zero-Knowledge Encrypted Key Ring Sync Upload (Encrypted strictly client-side with PBKDF2 + AES-GCM)
 export const uploadEncryptedKeyRing = async (req, res) => {
-    return res.status(200).json({ message: 'Device-local encryption active. Cloud backup disabled.' });
+    try {
+        const { encryptedKeyRing, encryptedKeyRingIv, clear } = req.body || {};
+        const user = await User.findById(req.user._id);
+        if (!user) return res.status(404).json({ message: 'User not found.' });
+
+        if (clear === true) {
+            user.encryptedKeyRing = null;
+            user.encryptedKeyRingIv = null;
+            await user.save();
+            return res.status(200).json({ message: 'Encrypted key sync data cleared from server.' });
+        }
+
+        if (typeof encryptedKeyRing !== 'string' || !encryptedKeyRing || encryptedKeyRing.length > 131072 ||
+            typeof encryptedKeyRingIv !== 'string' || !encryptedKeyRingIv || encryptedKeyRingIv.length > 256) {
+            return res.status(400).json({ message: 'Invalid encrypted key sync payload.' });
+        }
+
+        user.encryptedKeyRing = encryptedKeyRing;
+        user.encryptedKeyRingIv = encryptedKeyRingIv;
+        await user.save();
+
+        return res.status(200).json({ message: 'Zero-knowledge encrypted key sync uploaded.' });
+    } catch (error) {
+        console.error('uploadEncryptedKeyRing error:', error);
+        return res.status(500).json({ message: 'Server error saving key sync.' });
+    }
 };
 
-// @desc Fetch Zero-Knowledge Encrypted Private Key Ring Backup (Disabled)
+// @desc Fetch Zero-Knowledge Encrypted Key Ring Sync Blob
 export const getEncryptedKeyRing = async (req, res) => {
-    return res.status(404).json({ message: 'Device-local encryption active. No cloud backup available.' });
+    try {
+        const user = await User.findById(req.user._id).select('encryptedKeyRing encryptedKeyRingIv').lean();
+        if (!user || !user.encryptedKeyRing || !user.encryptedKeyRingIv) {
+            return res.status(404).json({ message: 'No synced key bundle found. Push keys from your other device first.' });
+        }
+        return res.status(200).json({
+            encryptedKeyRing: user.encryptedKeyRing,
+            encryptedKeyRingIv: user.encryptedKeyRingIv
+        });
+    } catch (error) {
+        console.error('getEncryptedKeyRing error:', error);
+        return res.status(500).json({ message: 'Server error fetching key sync.' });
+    }
+};
+
+// @desc Delete Zero-Knowledge Encrypted Key Ring Sync Blob from Server
+export const clearEncryptedKeyRing = async (req, res) => {
+    try {
+        await User.findByIdAndUpdate(req.user._id, {
+            $set: { encryptedKeyRing: null, encryptedKeyRingIv: null }
+        });
+        return res.status(200).json({ message: 'Server key sync bundle wiped.' });
+    } catch (error) {
+        console.error('clearEncryptedKeyRing error:', error);
+        return res.status(500).json({ message: 'Server error clearing key sync.' });
+    }
 };
 
 // @desc Save user's 128-d Face Biometric Descriptor & eye baseline

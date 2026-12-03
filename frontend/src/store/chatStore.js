@@ -611,13 +611,34 @@ async function decryptSingleMessage(msg, activeRecipientId) {
         // Decrypt outer message if needed
         if (outerNeedsDecryption) {
             const targetCipher = msg.originalCiphertext || msg.content;
-            const decryptedPlaintext = await tryDecryptCipher(targetCipher, msg.iv);
+            let decryptedPlaintext = await tryDecryptCipher(targetCipher, msg.iv);
+
+            // Multi-device fallback: try extraEnvelopes if primary device key isn't on this browser
+            if (decryptedPlaintext === null && Array.isArray(msg.extraEnvelopes) && msg.extraEnvelopes.length > 0) {
+                for (const env of msg.extraEnvelopes) {
+                    if (!env?.recipientKeyId || !env?.content || !env?.iv) continue;
+                    try {
+                        const envMyKeyId = senderId === myId ? (msg.senderKeyId || null) : env.recipientKeyId;
+                        const envTheirKeyId = senderId === myId ? env.recipientKeyId : (msg.senderKeyId || null);
+                        const envSecretObj = await getSharedSecret(recipientId, envMyKeyId, envTheirKeyId);
+                        if (envSecretObj?.sharedKey) {
+                            const plain = await decryptMessage(env.content, env.iv, envSecretObj.sharedKey);
+                            if (plain !== null && plain !== undefined) {
+                                decryptedPlaintext = plain;
+                                break;
+                            }
+                        }
+                    } catch (envErr) {}
+                }
+            }
+
             if (decryptedPlaintext !== null) {
                 decryptedMsg.content = decryptedPlaintext;
                 decryptedMsg.encryptionVersion = 0;
                 decryptedMsg.iv = null;
                 delete decryptedMsg.originalCiphertext;
                 delete decryptedMsg.decryptionState;
+                delete decryptedMsg.extraEnvelopes;
             } else {
                 decryptedMsg.originalCiphertext = targetCipher;
                 decryptedMsg.content = msg.messageType === 'IMAGE' 
@@ -1429,6 +1450,7 @@ export const useChatStore = create(
                         let encryptionVersion = 0;
                         let resolvedSenderKeyId = null;
                         let resolvedRecipientKeyId = null;
+                        let extraEnvelopes = [];
 
                         try {
                             if ((messageType === 'TEXT' || messageType === 'IMAGE' || messageType === 'VIDEO') && content && typeof content === 'string') {
@@ -1480,6 +1502,39 @@ export const useChatStore = create(
                                             encryptionVersion = 1;
                                             resolvedSenderKeyId = myCurrentKeyId || 'legacy';
                                             resolvedRecipientKeyId = secretObj.theirKeyId || 'legacy';
+
+                                            // Multi-device E2EE for TEXT messages: also encrypt for up to 2 other recent peer device keys (last 7 days)
+                                            if (messageType === 'TEXT' && content.length <= 16000) {
+                                                try {
+                                                    const peerData = await getRecipientKeysData(activeRecipientId);
+                                                    const sevenDaysAgo = Date.now() - (7 * 24 * 60 * 60 * 1000);
+                                                    const altKeys = (peerData?.publicKeys || [])
+                                                        .filter(k =>
+                                                            k?.keyId &&
+                                                            k?.publicKey &&
+                                                            k.keyId !== resolvedRecipientKeyId &&
+                                                            (k.keyId === 'legacy' || (k.createdAt && new Date(k.createdAt).getTime() >= sevenDaysAgo))
+                                                        )
+                                                        .slice(-2);
+
+                                                    for (const alt of altKeys) {
+                                                        try {
+                                                            const altSecret = await Promise.race([
+                                                                getSharedSecret(activeRecipientId, myCurrentKeyId, alt.keyId),
+                                                                new Promise(r => setTimeout(() => r(null), 1500))
+                                                            ]);
+                                                            if (altSecret?.sharedKey) {
+                                                                const altEnc = await encryptMessage(content, altSecret.sharedKey);
+                                                                extraEnvelopes.push({
+                                                                    recipientKeyId: alt.keyId,
+                                                                    content: altEnc.ciphertext,
+                                                                    iv: altEnc.iv
+                                                                });
+                                                            }
+                                                        } catch (altErr) {}
+                                                    }
+                                                } catch (multiErr) {}
+                                            }
                                         } else {
                                             console.warn("[E2EE] Secret key unresolvable with recipient, falling back safely:", activeRecipientId);
                                             finalContent = content;
@@ -1502,6 +1557,7 @@ export const useChatStore = create(
                                 encryptionVersion,
                                 senderKeyId: resolvedSenderKeyId,
                                 recipientKeyId: resolvedRecipientKeyId,
+                                extraEnvelopes: extraEnvelopes.length > 0 ? extraEnvelopes : undefined,
                                 messageType,
                                 clientMessageId,
                                 selfDestructDuration: Number(options.selfDestructDuration) || 0,

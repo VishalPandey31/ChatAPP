@@ -2,8 +2,9 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../store/authStore';
 import { useProjectStore } from '../store/projectStore';
-import { FaPlus, FaUsers, FaSignOutAlt, FaTrash, FaShieldAlt, FaYoutube, FaComments, FaCheckCircle } from 'react-icons/fa';
+import { FaPlus, FaUsers, FaSignOutAlt, FaTrash, FaShieldAlt, FaYoutube, FaComments, FaCheckCircle, FaKey } from 'react-icons/fa';
 import FaceEnrollModal from '../components/biometrics/FaceEnrollModal';
+import DeviceKeySyncModal from '../components/DeviceKeySyncModal';
 
 const ProjectDashboard = () => {
   const { user, logout, socket, faceProfile, fetchFaceProfile, securityMode, setSecurityMode } = useAuthStore();
@@ -11,6 +12,7 @@ const ProjectDashboard = () => {
   const navigate = useNavigate();
   const [showNewProjectModal, setShowNewProjectModal] = useState(false);
   const [showFaceEnrollModal, setShowFaceEnrollModal] = useState(false);
+  const [showKeySyncModal, setShowKeySyncModal] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
 
   useEffect(() => {
@@ -83,6 +85,25 @@ const ProjectDashboard = () => {
         </h1>
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
           <span style={{ color: '#94a3b8', fontSize: '14px' }}>Welcome, <strong style={{ color: '#f8fafc' }}>{user?.name || user?.email?.split('@')[0]}</strong></span>
+          <button
+            onClick={() => setShowKeySyncModal(true)}
+            title="Sync Device Keys (PC ↔ Phone)"
+            style={{
+              backgroundColor: 'rgba(59, 130, 246, 0.14)',
+              color: '#60a5fa',
+              border: '1px solid rgba(59, 130, 246, 0.35)',
+              borderRadius: '8px',
+              padding: '6px 12px',
+              fontSize: '12.5px',
+              fontWeight: '600',
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px'
+            }}
+          >
+            <FaKey /> Sync Keys
+          </button>
           <button 
             onClick={logout} 
             title="Logout"
@@ -406,6 +427,12 @@ const ProjectDashboard = () => {
       <FaceEnrollModal 
         isOpen={showFaceEnrollModal} 
         onClose={() => setShowFaceEnrollModal(false)} 
+      />
+
+      {/* DEVICE KEY SYNC MODAL */}
+      <DeviceKeySyncModal
+        isOpen={showKeySyncModal}
+        onClose={() => setShowKeySyncModal(false)}
       />
     </div>
   );

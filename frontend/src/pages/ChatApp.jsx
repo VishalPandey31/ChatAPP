@@ -33,6 +33,7 @@ import WatchTogetherModal from '../components/couple/WatchTogetherModal';
 import CoupleVaultModal from '../components/couple/CoupleVaultModal';
 import CoupleWatermark from '../components/couple/CoupleWatermark';
 import ViewOnceModal from '../components/couple/ViewOnceModal';
+import DeviceKeySyncModal from '../components/DeviceKeySyncModal';
 
 const playNotificationSound = () => {
     try {
@@ -145,6 +146,7 @@ const ChatApp = () => {
   const [aiStatus, setAiStatus] = useState(null);
   const [showBioEnroll, setShowBioEnroll] = useState(false);
   const [showBioSettings, setShowBioSettings] = useState(false);
+  const [showKeySyncModal, setShowKeySyncModal] = useState(false);
   const { faceProfile, fetchFaceProfile } = useAuthStore();
 
   // ─── SECRET COUPLE FEATURES STATE ───
@@ -1682,6 +1684,11 @@ const ChatApp = () => {
                       <span style={{ fontSize: '14px', fontWeight: '500', fontFamily: '"Inter", sans-serif' }}>EyeGuard Bio Security</span>
                     </div>
 
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '10px 12px', cursor: 'pointer', color: '#60A5FA', borderRadius: '6px', transition: 'background-color 0.2s' }} onClick={() => { setShowKeySyncModal(true); setShowMobileMenu(false); }}>
+                      <KeyRound size={18} />
+                      <span style={{ fontSize: '14px', fontWeight: '500', fontFamily: '"Inter", sans-serif' }}>Sync Device Keys (PC ↔ Phone)</span>
+                    </div>
+
                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '10px 12px', cursor: 'pointer', color: showSearchInput ? '#2563EB' : '#94A3B8', borderRadius: '6px', transition: 'background-color 0.2s', backgroundColor: showSearchInput ? '#1E293B' : 'transparent' }} onClick={() => { setShowSearchInput(!showSearchInput); setShowMobileMenu(false); }}>
                       <Search size={18} />
                       <span style={{ fontSize: '14px', fontWeight: '500', fontFamily: '"Inter", sans-serif' }}>Search Chat</span>
@@ -1811,6 +1818,9 @@ const ChatApp = () => {
               )}
               <span className="icon-btn" style={{ padding: '8px', borderRadius: '8px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'all 0.2s', color: '#EF4444' }} onClick={handleRemoteEmergencyWipe} title="💥 Remote Emergency Wipe (Burn All Chats)" onMouseEnter={e => e.currentTarget.style.backgroundColor = 'rgba(239, 68, 68, 0.2)'} onMouseLeave={e => e.currentTarget.style.backgroundColor = 'transparent'}>
                 <Trash2 size={18} />
+              </span>
+              <span className="icon-btn" style={{ padding: '8px', borderRadius: '8px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'all 0.2s', color: '#60A5FA' }} onClick={() => setShowKeySyncModal(true)} title="Sync Device Keys (PC ↔ Phone)" onMouseEnter={e => e.currentTarget.style.backgroundColor = 'rgba(96, 165, 250, 0.1)'} onMouseLeave={e => e.currentTarget.style.backgroundColor = 'transparent'}>
+                <KeyRound size={18} />
               </span>
               <span className="icon-btn" style={{ padding: '8px', borderRadius: '8px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'all 0.2s', color: '#3B82F6' }} onClick={() => setShowActivityModal(true)} title="Activity" onMouseEnter={e => e.currentTarget.style.backgroundColor = 'rgba(59, 130, 246, 0.1)'} onMouseLeave={e => e.currentTarget.style.backgroundColor = 'transparent'}>
                 <UserCircle size={18} />
@@ -2252,6 +2262,12 @@ const ChatApp = () => {
       {showActivityModal && (
         <SafeErrorBoundary onClose={() => setShowActivityModal(false)}>
           <ActiveMembersModal onClose={() => setShowActivityModal(false)} project={currentProject} />
+        </SafeErrorBoundary>
+      )}
+
+      {showKeySyncModal && (
+        <SafeErrorBoundary onClose={() => setShowKeySyncModal(false)}>
+          <DeviceKeySyncModal isOpen={showKeySyncModal} onClose={() => setShowKeySyncModal(false)} />
         </SafeErrorBoundary>
       )}
       

@@ -9,6 +9,7 @@ import {
     getPublicKey,
     uploadEncryptedKeyRing,
     getEncryptedKeyRing,
+    clearEncryptedKeyRing,
     saveFaceProfile,
     getFaceProfile,
     deleteFaceProfile,
@@ -29,9 +30,10 @@ router.get('/me', authenticateUser, getMe);
 router.post('/keys/upload', authenticateUser, requireApprovedUser, uploadPublicKey);       // Upload my public key
 router.get('/keys/:userId', authenticateUser, requireApprovedUser, getPublicKey);           // Fetch someone's public key
 
-// E2EE Encrypted Key Ring Backup Routes
+// E2EE Encrypted Key Ring Backup / Device Sync Routes
 router.post('/keys/backup', authenticateUser, requireApprovedUser, uploadEncryptedKeyRing);
 router.get('/keys/backup', authenticateUser, requireApprovedUser, getEncryptedKeyRing);
+router.delete('/keys/backup', authenticateUser, requireApprovedUser, clearEncryptedKeyRing);
 
 // Face Biometric & Couple Anti-Snatch Routes
 router.post('/face/register', authenticateUser, requireApprovedUser, saveFaceProfile);

@@ -251,6 +251,70 @@ export const useAuthStore = create((set, get) => ({
 
     restoreKeyRingWithPassword: async () => false,
 
+    exportDeviceKeyRingPayload: async () => {
+        const currentUser = get().user;
+        if (!currentUser?._id) throw new Error('Not logged in');
+        await get()._initE2EEKeys();
+        const keyRingKey = `e2ee_keys_${currentUser._id}`;
+        let ring = { currentKeyId: get().myCurrentKeyId || null, keys: {} };
+        try {
+            const raw = localStorage.getItem(keyRingKey);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed.keys === 'object') ring = parsed;
+            }
+        } catch (e) {}
+
+        const legacyPriv = localStorage.getItem(`e2ee_private_key_${currentUser._id}`) || localStorage.getItem('e2ee_private_key_jwk');
+        const legacyPub = localStorage.getItem(`e2ee_public_key_${currentUser._id}`) || localStorage.getItem('e2ee_public_key_jwk');
+        if (legacyPriv && legacyPub && !ring.keys['legacy']) {
+            ring.keys['legacy'] = { privateKeyJwk: legacyPriv, publicKeyJwk: legacyPub };
+        }
+        return ring;
+    },
+
+    mergeDeviceKeysIntoLocal: async (importedRing) => {
+        const currentUser = get().user;
+        if (!currentUser?._id) throw new Error('Not logged in');
+        if (!importedRing || typeof importedRing.keys !== 'object') {
+            throw new Error('Invalid key bundle.');
+        }
+
+        await get()._initE2EEKeys();
+        const keyRingKey = `e2ee_keys_${currentUser._id}`;
+        let localRing = { currentKeyId: get().myCurrentKeyId || null, keys: {} };
+        try {
+            const raw = localStorage.getItem(keyRingKey);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed.keys === 'object') localRing = parsed;
+            }
+        } catch (e) {}
+
+        let addedCount = 0;
+        for (const [kId, kObj] of Object.entries(importedRing.keys)) {
+            if (!kObj?.privateKeyJwk || !kObj?.publicKeyJwk) continue;
+            if (!localRing.keys[kId]) {
+                localRing.keys[kId] = {
+                    privateKeyJwk: kObj.privateKeyJwk,
+                    publicKeyJwk: kObj.publicKeyJwk
+                };
+                addedCount++;
+            }
+        }
+
+        if (!localRing.currentKeyId && importedRing.currentKeyId && localRing.keys[importedRing.currentKeyId]) {
+            localRing.currentKeyId = importedRing.currentKeyId;
+        }
+
+        localStorage.setItem(keyRingKey, JSON.stringify(localRing));
+        set({ myKeyRing: localRing });
+
+        clearUserEncryptionCache();
+        await useChatStore.getState().redecryptCurrentMessages?.();
+        return { addedCount, totalKeys: Object.keys(localRing.keys).length };
+    },
+
     _uploadPublicKey: async (keyData) => {
         try {
             if (!keyData) return;
